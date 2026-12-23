@@ -1,1045 +1,510 @@
-<!DOCTYPE html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QuoteSnap — 一鍵報價單生成器</title>
-  <style>
-    :root {
-      --primary: #1d4ed8;
-      --primary-hover: #1e40af;
-      --bg: #f1f5f9;
-      --card: #ffffff;
-      --text: #0f172a;
-      --muted: #64748b;
-      --border: #cbd5e1;
-      --danger: #dc2626;
-      --success: #059669;
+#!/usr/bin/env python3
+"""
+CleanBox — 下載資料夾一鍵自動分類與去重複整理神器
+僅使用 Python 標準函式庫（Python 3.8+），Windows / macOS / Linux 皆可直接執行。
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import sys
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# ─── 分類規則（可自行擴充） ────────────────────────────────────
+CATEGORIES: Dict[str, Tuple[str, ...]] = {
+    "01_文件與報告": (
+        ".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".pages",
+    ),
+    "02_試算表與簡報": (
+        ".xls", ".xlsx", ".csv", ".ods", ".numbers",
+        ".ppt", ".pptx", ".odp", ".key",
+    ),
+    "03_圖片與設計": (
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+        ".svg", ".ico", ".heic", ".tif", ".tiff", ".psd", ".ai", ".fig",
+    ),
+    "04_影音媒體": (
+        ".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm",
+        ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg",
+    ),
+    "05_壓縮檔": (
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+    ),
+    "06_安裝檔與執行檔": (
+        ".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".appimage", ".apk", ".iso",
+    ),
+    "07_程式與資料": (
+        ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css",
+        ".json", ".xml", ".yaml", ".yml", ".sql", ".java", ".c", ".cpp", ".rs", ".go",
+        ".ipynb", ".sh", ".bat", ".ps1", ".toml", ".ini",
+    ),
+    "08_電子書與字型": (
+        ".epub", ".mobi", ".azw3", ".ttf", ".otf", ".woff", ".woff2",
+    ),
+}
+OTHER_FOLDER = "09_其他檔案"
+DUP_FOLDER = "_重複檔案待確認"
+HISTORY_FILE = ".cleanbox_history.json"
+REPORT_PREFIX = "cleanbox_report_"
+
+# 自動略過的暫存檔／系統檔（避免動到下載到一半的檔案）
+IGNORE_SUFFIXES = (".crdownload", ".part", ".tmp", ".opdownload", ".download")
+IGNORE_NAMES = {".ds_store", "thumbs.db", "desktop.ini", HISTORY_FILE.lower()}
+
+# 偵測常見瀏覽器或系統自動命名的副本，例如：報告 (1).pdf、photo - Copy.jpg
+DUP_NAME_PATTERN = re.compile(
+    r"(\s*\(\d+\)|\s*-\s*copy(\s*\d*)?|\s*複製|\s*副本)+$", re.IGNORECASE
+)
+
+
+def format_size(num_bytes: int) -> str:
+    """將位元組轉為易讀單位。"""
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024
+    return f"{num_bytes} B"
+
+
+def calc_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """分塊計算檔案 SHA-256 雜湊值，支援大型檔案不耗盡記憶體。"""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def get_category(file_path: Path) -> str:
+    """依副檔名決定分類資料夾名稱。"""
+    suffix = file_path.suffix.lower()
+    for folder, exts in CATEGORIES.items():
+        if suffix in exts:
+            return folder
+    return OTHER_FOLDER
+
+
+def should_ignore(file_path: Path, script_path: Optional[Path]) -> bool:
+    """判斷是否應該略過該檔案。"""
+    name_lower = file_path.name.lower()
+    if name_lower in IGNORE_NAMES:
+        return True
+    if name_lower.startswith("."):
+        return True
+    if name_lower.startswith(REPORT_PREFIX) and name_lower.endswith(".txt"):
+        return True
+    if any(name_lower.endswith(s) for s in IGNORE_SUFFIXES):
+        return True
+    if script_path is not None and file_path.resolve() == script_path.resolve():
+        return True
+    return False
+
+
+def choose_original(files: List[Path]) -> Tuple[Path, List[Path]]:
+    """
+    從一組內容完全相同的檔案中挑選要「保留」的原檔。
+    優先順序：
+      1. 檔名不包含 (1) / - Copy / 複製 / 副本 等副本標記
+      2. 較早的修改時間（mtime）
+      3. 較短的檔名
+      4. 字典序
+    """
+    def rank(p: Path) -> Tuple[int, float, int, str]:
+        looks_like_dup = 1 if DUP_NAME_PATTERN.search(p.stem) else 0
+        return (looks_like_dup, p.stat().st_mtime, len(p.name), p.name.lower())
+
+    ordered = sorted(files, key=rank)
+    return ordered[0], ordered[1:]
+
+
+def make_unique_path(dest: Path, reserved: set) -> Path:
+    """若目的地已存在同名檔案，自動加上 (1)、(2)... 避免覆蓋。"""
+    candidate = dest
+    counter = 1
+    while candidate.exists() or candidate.resolve() in reserved:
+        candidate = dest.with_name(f"{dest.stem} ({counter}){dest.suffix}")
+        counter += 1
+    reserved.add(candidate.resolve())
+    return candidate
+
+
+def scan_folder(
+    target_dir: Path,
+    by_month: bool = False,
+    script_path: Optional[Path] = None,
+) -> Dict:
+    """掃描目標資料夾最外層檔案，規劃分類與去重複搬移計畫（不實際更動檔案）。"""
+    files: List[Path] = []
+    skipped: List[Path] = []
+
+    for entry in sorted(target_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if should_ignore(entry, script_path):
+            skipped.append(entry)
+            continue
+        files.append(entry)
+
+    # 第一階段：依檔案大小分組（只有大小相同才算 SHA-256，大幅加速掃描）
+    size_groups: Dict[int, List[Path]] = defaultdict(list)
+    for f in files:
+        size_groups[f.stat().st_size].append(f)
+
+    hash_groups: Dict[Tuple[int, str], List[Path]] = defaultdict(list)
+    for size, group in size_groups.items():
+        if len(group) < 2:
+            continue
+        for f in group:
+            try:
+                file_hash = calc_sha256(f)
+                hash_groups[(size, file_hash)].append(f)
+            except OSError:
+                skipped.append(f)
+
+    dup_map: Dict[Path, Path] = {}  # 重複檔 -> 保留的原檔
+    dup_groups_count = 0
+    for (_, _), group in hash_groups.items():
+        if len(group) < 2:
+            continue
+        dup_groups_count += 1
+        keeper, duplicates = choose_original(group)
+        for dup in duplicates:
+            dup_map[dup] = keeper
+
+    # 規劃搬移清單
+    moves: List[Dict] = []
+    category_stats: Dict[str, Dict[str, int]] = defaultdict(lambda: {"count": 0, "bytes": 0})
+    reserved_targets: set = set()
+    dup_bytes = 0
+
+    for f in files:
+        f_size = f.stat().st_size
+        if f in dup_map:
+            dest_dir = target_dir / DUP_FOLDER
+            category_label = DUP_FOLDER
+            reason = f"與「{dup_map[f].name}」內容完全相同"
+            dup_bytes += f_size
+        else:
+            category = get_category(f)
+            if by_month:
+                month = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m")
+                dest_dir = target_dir / category / month
+                category_label = f"{category}/{month}"
+            else:
+                dest_dir = target_dir / category
+                category_label = category
+            reason = "自動分類"
+
+        planned_dest = make_unique_path(dest_dir / f.name, reserved_targets)
+        moves.append({
+            "src": str(f),
+            "dst": str(planned_dest),
+            "name": f.name,
+            "dest_rel": str(planned_dest.relative_to(target_dir)),
+            "size": f_size,
+            "category": category_label,
+            "is_duplicate": f in dup_map,
+            "reason": reason,
+        })
+        category_stats[category_label]["count"] += 1
+        category_stats[category_label]["bytes"] += f_size
+
+    return {
+        "target_dir": str(target_dir),
+        "total_files": len(files),
+        "skipped_files": len(skipped),
+        "dup_groups": dup_groups_count,
+        "dup_count": len(dup_map),
+        "dup_bytes": dup_bytes,
+        "total_bytes": sum(m["size"] for m in moves),
+        "category_stats": dict(sorted(category_stats.items())),
+        "moves": moves,
     }
 
-    * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-
-    /* 頂部工具列 */
-    .topbar {
-      background: #0f172a;
-      color: #fff;
-      padding: 12px 20px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      position: sticky;
-      top: 0;
-      z-index: 10;
-    }
-
-    .brand {
-      display: flex;
-      align-items: baseline;
-      gap: 10px;
-    }
-
-    .brand h1 {
-      margin: 0;
-      font-size: 1.2rem;
-      letter-spacing: 0.5px;
-    }
-
-    .save-status {
-      font-size: 0.8rem;
-      color: #94a3b8;
-    }
-
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-
-    button {
-      cursor: pointer;
-      border: 1px solid transparent;
-      border-radius: 8px;
-      padding: 7px 13px;
-      font-size: 0.88rem;
-      font-weight: 600;
-      transition: 0.15s ease;
-      font-family: inherit;
-    }
-
-    .btn-primary { background: var(--primary); color: #fff; }
-    .btn-primary:hover { background: var(--primary-hover); }
-    .btn-success { background: var(--success); color: #fff; }
-    .btn-success:hover { background: #047857; }
-    .btn-light { background: #e2e8f0; color: var(--text); }
-    .btn-light:hover { background: #cbd5e1; }
-    .btn-outline { background: transparent; color: #fff; border-color: #475569; }
-    .btn-outline:hover { background: #1e293b; }
-    .btn-danger-ghost { background: transparent; color: var(--danger); padding: 4px 8px; }
-    .btn-danger-ghost:hover { background: #fee2e2; }
-
-    /* 主版面：左編輯、右預覽 */
-    .workspace {
-      max-width: 1440px;
-      margin: 20px auto;
-      padding: 0 16px 40px;
-      display: grid;
-      grid-template-columns: minmax(340px, 460px) 1fr;
-      gap: 20px;
-      align-items: start;
-    }
-
-    .panel {
-      background: var(--card);
-      border-radius: 12px;
-      padding: 18px;
-      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
-    }
-
-    .section-title {
-      font-size: 0.95rem;
-      font-weight: 700;
-      margin: 18px 0 10px;
-      padding-bottom: 6px;
-      border-bottom: 2px solid #e2e8f0;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .section-title:first-child { margin-top: 0; }
-
-    .grid-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-
-    .field {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      margin-bottom: 10px;
-    }
-
-    label {
-      font-size: 0.8rem;
-      color: var(--muted);
-      font-weight: 600;
-    }
-
-    input[type="text"],
-    input[type="number"],
-    input[type="date"],
-    select,
-    textarea {
-      width: 100%;
-      padding: 7px 9px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      font-size: 0.9rem;
-      font-family: inherit;
-      color: var(--text);
-      background: #fff;
-    }
-
-    input:focus, select:focus, textarea:focus {
-      outline: 2px solid rgba(29, 78, 216, 0.25);
-      border-color: var(--primary);
-    }
-
-    textarea { resize: vertical; min-height: 76px; }
-
-    /* 項目編輯卡片 */
-    .item-card {
-      border: 1px solid #e2e8f0;
-      border-radius: 8px;
-      padding: 10px;
-      margin-bottom: 8px;
-      background: #f8fafc;
-    }
-
-    .item-card-top {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-      margin-bottom: 8px;
-    }
-
-    .item-card-nums {
-      display: grid;
-      grid-template-columns: 1fr 0.9fr 1.3fr;
-      gap: 6px;
-    }
-
-    .item-card-sub {
-      margin-top: 6px;
-      text-align: right;
-      font-size: 0.82rem;
-      color: var(--muted);
-      font-weight: 600;
-    }
-
-    .template-chips {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 8px;
-    }
-
-    .chip {
-      font-size: 0.78rem;
-      padding: 4px 9px;
-      background: #eff6ff;
-      color: var(--primary);
-      border: 1px solid #bfdbfe;
-      border-radius: 999px;
-    }
-
-    .chip:hover { background: #dbeafe; }
-
-    .checkbox-inline {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 0.85rem;
-      color: var(--text);
-      cursor: pointer;
-    }
-
-    /* A4 報價單預覽區 */
-    .preview-wrapper {
-      background: var(--card);
-      border-radius: 12px;
-      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
-      padding: 40px 44px;
-      min-height: 860px;
-      display: flex;
-      flex-direction: column;
-    }
-
-    .quote-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      border-bottom: 3px solid var(--primary);
-      padding-bottom: 18px;
-      margin-bottom: 24px;
-      gap: 16px;
-    }
-
-    .quote-title {
-      font-size: 1.9rem;
-      font-weight: 800;
-      color: var(--primary);
-      margin: 0 0 4px;
-      letter-spacing: 1px;
-    }
-
-    .quote-subtitle {
-      margin: 0;
-      font-size: 0.85rem;
-      color: var(--muted);
-      letter-spacing: 2px;
-    }
-
-    .quote-meta {
-      text-align: right;
-      font-size: 0.88rem;
-      line-height: 1.7;
-    }
-
-    .quote-parties {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 24px;
-      margin-bottom: 24px;
-      font-size: 0.9rem;
-    }
-
-    .party-box {
-      background: #f8fafc;
-      border-radius: 8px;
-      padding: 12px 14px;
-      border: 1px solid #e2e8f0;
-    }
-
-    .party-label {
-      font-size: 0.75rem;
-      color: var(--muted);
-      font-weight: 700;
-      text-transform: uppercase;
-      margin-bottom: 4px;
-    }
-
-    .party-name {
-      font-size: 1.02rem;
-      font-weight: 700;
-      margin-bottom: 4px;
-    }
-
-    .party-detail {
-      color: #334155;
-      white-space: pre-line;
-      font-size: 0.86rem;
-    }
-
-    table.quote-table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-bottom: 20px;
-      font-size: 0.9rem;
-    }
-
-    table.quote-table th {
-      background: #0f172a;
-      color: #fff;
-      text-align: left;
-      padding: 9px 10px;
-      font-weight: 600;
-    }
-
-    table.quote-table td {
-      padding: 10px;
-      border-bottom: 1px solid #e2e8f0;
-      vertical-align: top;
-    }
-
-    .num { text-align: right !important; white-space: nowrap; }
-    .center { text-align: center !important; white-space: nowrap; }
-
-    .summary-area {
-      display: flex;
-      justify-content: flex-end;
-      margin-bottom: 26px;
-    }
-
-    .summary-box {
-      width: 310px;
-      font-size: 0.92rem;
-    }
-
-    .summary-row {
-      display: flex;
-      justify-content: space-between;
-      padding: 5px 4px;
-      border-bottom: 1px dashed #e2e8f0;
-    }
-
-    .summary-row.total {
-      border-top: 2px solid #0f172a;
-      border-bottom: 2px solid #0f172a;
-      font-size: 1.15rem;
-      font-weight: 800;
-      color: var(--primary);
-      padding: 10px 4px;
-      margin-top: 4px;
-    }
-
-    .summary-row.deposit {
-      margin-top: 6px;
-      background: #eff6ff;
-      padding: 6px 8px;
-      border-radius: 6px;
-      border-bottom: none;
-      font-weight: 600;
-      font-size: 0.88rem;
-    }
-
-    .notes-box {
-      margin-top: auto;
-      padding-top: 14px;
-      border-top: 1px solid #cbd5e1;
-      font-size: 0.85rem;
-      color: #334155;
-      white-space: pre-line;
-    }
-
-    .signatures {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 40px;
-      margin-top: 32px;
-      font-size: 0.85rem;
-      color: var(--muted);
-    }
-
-    .sig-line {
-      border-top: 1px solid #94a3b8;
-      margin-top: 36px;
-      padding-top: 6px;
-    }
-
-    .watermark-footer {
-      text-align: center;
-      font-size: 0.75rem;
-      color: #94a3b8;
-      margin-top: 22px;
-    }
-
-    .toast {
-      position: fixed;
-      bottom: 22px;
-      right: 22px;
-      background: #0f172a;
-      color: #fff;
-      padding: 10px 16px;
-      border-radius: 8px;
-      font-size: 0.88rem;
-      opacity: 0;
-      transform: translateY(10px);
-      pointer-events: none;
-      transition: 0.2s ease;
-      z-index: 99;
-    }
-
-    .toast.show { opacity: 1; transform: translateY(0); }
-
-    @media (max-width: 960px) {
-      .workspace { grid-template-columns: 1fr; }
-      .preview-wrapper { padding: 24px 18px; min-height: auto; }
-      .quote-parties { grid-template-columns: 1fr; }
-    }
-
-    /* A4 列印／匯出 PDF 樣式 */
-    @page { size: A4; margin: 14mm; }
-    @media print {
-      body { background: #fff; }
-      .topbar, .editor-panel, .toast { display: none !important; }
-      .workspace {
-        display: block;
-        margin: 0;
-        padding: 0;
-        max-width: none;
-      }
-      .preview-wrapper {
-        box-shadow: none;
-        padding: 0;
-        border-radius: 0;
-        min-height: 260mm;
-      }
-      table.quote-table th {
-        -webkit-print-color-adjust: exact;
-        print-color-adjust: exact;
-      }
-      .summary-row.deposit, .party-box {
-        -webkit-print-color-adjust: exact;
-        print-color-adjust: exact;
-      }
-    }
-  </style>
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <h1>QuoteSnap 一鍵報價單生成器</h1>
-      <span class="save-status" id="saveStatus">就緒</span>
-    </div>
-    <div class="actions">
-      <button class="btn-outline" type="button" id="btnExportJson">匯出 JSON</button>
-      <button class="btn-outline" type="button" id="btnImportJson">匯入 JSON</button>
-      <input type="file" id="importFile" accept=".json" hidden />
-      <button class="btn-outline" type="button" id="btnReset">載入範例</button>
-      <button class="btn-success" type="button" id="btnCopyLine">複製 LINE 報價摘要</button>
-      <button class="btn-primary" type="button" id="btnPrint">列印 / 另存 PDF</button>
-    </div>
-  </header>
-
-  <main class="workspace">
-    <!-- 左側編輯區 -->
-    <section class="panel editor-panel">
-      <div class="section-title">報價單資訊</div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="quoteNo">報價單編號</label>
-          <input type="text" id="quoteNo" />
-        </div>
-        <div class="field">
-          <label for="validDays">有效天數（天）</label>
-          <input type="number" id="validDays" min="1" step="1" />
-        </div>
-      </div>
-      <div class="field">
-        <label for="quoteDate">報價日期</label>
-        <input type="date" id="quoteDate" />
-      </div>
-
-      <div class="section-title">報價方（我方）</div>
-      <div class="field">
-        <label for="senderName">姓名／工作室／公司</label>
-        <input type="text" id="senderName" />
-      </div>
-      <div class="field">
-        <label for="senderDetail">聯絡方式／統編／匯款帳號</label>
-        <textarea id="senderDetail"></textarea>
-      </div>
-
-      <div class="section-title">客戶資訊（對方）</div>
-      <div class="field">
-        <label for="clientName">客戶名稱／公司抬頭</label>
-        <input type="text" id="clientName" />
-      </div>
-      <div class="field">
-        <label for="clientDetail">聯絡人／電話／統編／信箱</label>
-        <textarea id="clientDetail"></textarea>
-      </div>
-
-      <div class="section-title">
-        <span>報價項目明細</span>
-        <button class="btn-light" type="button" id="btnAddItem" style="padding:4px 10px;font-size:0.8rem;">＋ 新增項目</button>
-      </div>
-      <div id="itemsEditor"></div>
-
-      <div class="section-title">折扣、稅率與訂金</div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="discountType">折扣方式</label>
-          <select id="discountType">
-            <option value="none">無折扣</option>
-            <option value="percent">百分比折扣（%）</option>
-            <option value="fixed">固定折讓（元）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="discountValue">折扣數值</label>
-          <input type="number" id="discountValue" min="0" step="1" />
-        </div>
-      </div>
-      <div class="grid-2" style="align-items:end;">
-        <div class="field">
-          <label class="checkbox-inline" style="margin-bottom:6px;">
-            <input type="checkbox" id="taxEnabled" />
-            <span>外加稅額</span>
-          </label>
-          <input type="number" id="taxRate" min="0" max="100" step="0.5" placeholder="稅率 %" />
-        </div>
-        <div class="field">
-          <label for="depositPercent">訂金比例（%）</label>
-          <input type="number" id="depositPercent" min="0" max="100" step="5" />
-        </div>
-      </div>
-
-      <div class="section-title">備註與條款（可一鍵套用範本）</div>
-      <div class="template-chips">
-        <button type="button" class="chip" data-tpl="dev">軟體／網站開發</button>
-        <button type="button" class="chip" data-tpl="design">設計／攝影剪輯</button>
-        <button type="button" class="chip" data-tpl="tutor">課程／顧問服務</button>
-      </div>
-      <textarea id="notes" style="min-height:110px;"></textarea>
-    </section>
-
-    <!-- 右側即時 A4 預覽 -->
-    <section class="preview-wrapper" id="quotePreview">
-      <div class="quote-header">
-        <div>
-          <h2 class="quote-title">報價單</h2>
-          <p class="quote-subtitle">QUOTATION</p>
-        </div>
-        <div class="quote-meta" id="pMeta"></div>
-      </div>
-
-      <div class="quote-parties">
-        <div class="party-box">
-          <div class="party-label">報價方 From</div>
-          <div class="party-name" id="pSenderName"></div>
-          <div class="party-detail" id="pSenderDetail"></div>
-        </div>
-        <div class="party-box">
-          <div class="party-label">客戶方 To</div>
-          <div class="party-name" id="pClientName"></div>
-          <div class="party-detail" id="pClientDetail"></div>
-        </div>
-      </div>
-
-      <table class="quote-table">
-        <thead>
-          <tr>
-            <th class="center" style="width:46px;">項次</th>
-            <th>項目說明</th>
-            <th class="num" style="width:74px;">數量</th>
-            <th class="center" style="width:66px;">單位</th>
-            <th class="num" style="width:110px;">單價</th>
-            <th class="num" style="width:120px;">小計</th>
-          </tr>
-        </thead>
-        <tbody id="pItemsBody"></tbody>
-      </table>
-
-      <div class="summary-area">
-        <div class="summary-box" id="pSummary"></div>
-      </div>
-
-      <div class="notes-box" id="pNotes"></div>
-
-      <div class="signatures">
-        <div class="sig-line">報價方簽章 / 日期</div>
-        <div class="sig-line">客戶確認簽章（回簽即視同確認委託）/ 日期</div>
-      </div>
-
-      <div class="watermark-footer">本報價單由 QuoteSnap 免費版生成</div>
-    </section>
-  </main>
-
-  <div class="toast" id="toast"></div>
-
-  <script>
-    const STORAGE_KEY = "quotesnap_draft_v1";
-
-    const NOTE_TEMPLATES = {
-      dev:
-        "1. 確認報價並支付訂金後正式啟動開發，預計工期 14 個工作天。\n" +
-        "2. 含 2 次版面與流程微調；超出原規格範圍之新需求將另行估價。\n" +
-        "3. 交付驗收後 7 日內結清尾款，並提供 30 天免費程式錯誤修正保固。",
-      design:
-        "1. 確認報價並支付訂金後排程製作，初稿將於 5 個工作天內提供。\n" +
-        "2. 本報價含 2 次修改，第 3 次起每次酌收調整費；結案結清尾款後交付原始檔。\n" +
-        "3. 作品完成後，報價方保留放入個人作品集展示之權利（若需保密請事先告知）。",
-      tutor:
-        "1. 本服務採預約排程制，如需調課或改期請於 24 小時前通知。\n" +
-        "2. 教材與講義電子檔僅供客戶內部學習使用，請勿未經授權公開轉載。\n" +
-        "3. 費用於首堂開始前匯款結清。"
-    };
-
-    function todayISO() {
-      const d = new Date();
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, "0");
-      const day = String(d.getDate()).padStart(2, "0");
-      return `${y}-${m}-${day}`;
-    }
-
-    function addDaysISO(isoDate, days) {
-      const parts = (isoDate || todayISO()).split("-").map(Number);
-      if (parts.length !== 3 || parts.some(isNaN)) return "";
-      const d = new Date(parts[0], parts[1] - 1, parts[2]);
-      d.setDate(d.getDate() + Math.max(0, Number(days) || 0));
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    }
-
-    function makeDefaultState() {
-      const today = todayISO();
-      return {
-        quoteNo: `Q${today.replaceAll("-", "")}-001`,
-        quoteDate: today,
-        validDays: 14,
-        senderName: "小明的數位工作室",
-        senderDetail: "聯絡信箱：hello@example.com\n聯絡電話：0912-345-678\n匯款帳號：（填寫銀行代碼與帳號）",
-        clientName: "某某有限公司",
-        clientDetail: "聯絡人：王先生\n聯絡電話：02-2345-6789\n統一編號：12345678",
-        items: [
-          { name: "品牌形象網站首頁設計與切版（含 RWD）", qty: 1, unit: "式", price: 18000 },
-          { name: "後台表單與 Email 通知串接", qty: 1, unit: "式", price: 6500 },
-          { name: "網域與主機部署設定", qty: 1, unit: "次", price: 2500 }
-        ],
-        discountType: "none",
-        discountValue: 0,
-        taxEnabled: true,
-        taxRate: 5,
-        depositPercent: 30,
-        notes: NOTE_TEMPLATES.dev
-      };
-    }
-
-    function fmtMoney(n) {
-      return `NT$ ${new Intl.NumberFormat("zh-TW").format(Math.round(n))}`;
-    }
-
-    let state = loadState();
-
-    function loadState() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && Array.isArray(parsed.items)) {
-            return { ...makeDefaultState(), ...parsed };
-          }
-        }
-      } catch (_) {}
-      return makeDefaultState();
-    }
-
-    function saveState() {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        const t = new Date().toLocaleTimeString("zh-TW", { hour12: false });
-        document.getElementById("saveStatus").textContent = `已自動儲存 ${t}`;
-      } catch (_) {
-        document.getElementById("saveStatus").textContent = "無法儲存草稿";
-      }
-    }
-
-    function showToast(msg) {
-      const el = document.getElementById("toast");
-      el.textContent = msg;
-      el.classList.add("show");
-      clearTimeout(showToast._timer);
-      showToast._timer = setTimeout(() => el.classList.remove("show"), 2200);
-    }
-
-    function calcTotals() {
-      const subtotal = state.items.reduce(
-        (sum, it) => sum + (Number(it.qty) || 0) * (Number(it.price) || 0),
-        0
-      );
-      let discountAmount = 0;
-      const dVal = Math.max(0, Number(state.discountValue) || 0);
-      if (state.discountType === "percent") {
-        discountAmount = Math.round(subtotal * Math.min(100, dVal) / 100);
-      } else if (state.discountType === "fixed") {
-        discountAmount = Math.min(subtotal, dVal);
-      }
-      const afterDiscount = Math.max(0, subtotal - discountAmount);
-      const taxAmount = state.taxEnabled
-        ? Math.round(afterDiscount * Math.max(0, Number(state.taxRate) || 0) / 100)
-        : 0;
-      const grandTotal = afterDiscount + taxAmount;
-      const depPct = Math.min(100, Math.max(0, Number(state.depositPercent) || 0));
-      const depositAmount = Math.round(grandTotal * depPct / 100);
-      const balanceAmount = grandTotal - depositAmount;
-      return { subtotal, discountAmount, afterDiscount, taxAmount, grandTotal, depPct, depositAmount, balanceAmount };
-    }
-
-    function syncStaticInputs() {
-      document.getElementById("quoteNo").value = state.quoteNo;
-      document.getElementById("quoteDate").value = state.quoteDate;
-      document.getElementById("validDays").value = state.validDays;
-      document.getElementById("senderName").value = state.senderName;
-      document.getElementById("senderDetail").value = state.senderDetail;
-      document.getElementById("clientName").value = state.clientName;
-      document.getElementById("clientDetail").value = state.clientDetail;
-      document.getElementById("discountType").value = state.discountType;
-      document.getElementById("discountValue").value = state.discountValue;
-      document.getElementById("discountValue").disabled = state.discountType === "none";
-      document.getElementById("taxEnabled").checked = !!state.taxEnabled;
-      document.getElementById("taxRate").value = state.taxRate;
-      document.getElementById("taxRate").disabled = !state.taxEnabled;
-      document.getElementById("depositPercent").value = state.depositPercent;
-      document.getElementById("notes").value = state.notes;
-    }
-
-    function renderItemsEditor() {
-      const container = document.getElementById("itemsEditor");
-      container.innerHTML = "";
-      state.items.forEach((item, idx) => {
-        const card = document.createElement("div");
-        card.className = "item-card";
-
-        const top = document.createElement("div");
-        top.className = "item-card-top";
-
-        const nameInput = document.createElement("input");
-        nameInput.type = "text";
-        nameInput.placeholder = "項目名稱與說明";
-        nameInput.value = item.name;
-
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "btn-danger-ghost";
-        delBtn.textContent = "刪除";
-        delBtn.title = "刪除此項目";
-
-        top.append(nameInput, delBtn);
-
-        const nums = document.createElement("div");
-        nums.className = "item-card-nums";
-
-        const qtyInput = document.createElement("input");
-        qtyInput.type = "number";
-        qtyInput.min = "0";
-        qtyInput.step = "0.5";
-        qtyInput.placeholder = "數量";
-        qtyInput.value = item.qty;
-
-        const unitInput = document.createElement("input");
-        unitInput.type = "text";
-        unitInput.placeholder = "單位";
-        unitInput.value = item.unit;
-
-        const priceInput = document.createElement("input");
-        priceInput.type = "number";
-        priceInput.min = "0";
-        priceInput.step = "1";
-        priceInput.placeholder = "單價（元）";
-        priceInput.value = item.price;
-
-        nums.append(qtyInput, unitInput, priceInput);
-
-        const subEl = document.createElement("div");
-        subEl.className = "item-card-sub";
-        const updateSub = () => {
-          subEl.textContent = `小計：${fmtMoney((Number(item.qty) || 0) * (Number(item.price) || 0))}`;
-        };
-        updateSub();
-
-        nameInput.addEventListener("input", () => {
-          item.name = nameInput.value;
-          saveState();
-          renderPreview();
-        });
-        qtyInput.addEventListener("input", () => {
-          item.qty = qtyInput.value;
-          updateSub();
-          saveState();
-          renderPreview();
-        });
-        unitInput.addEventListener("input", () => {
-          item.unit = unitInput.value;
-          saveState();
-          renderPreview();
-        });
-        priceInput.addEventListener("input", () => {
-          item.price = priceInput.value;
-          updateSub();
-          saveState();
-          renderPreview();
-        });
-        delBtn.addEventListener("click", () => {
-          if (state.items.length === 1) {
-            showToast("至少需要保留一項報價明細");
-            return;
-          }
-          state.items.splice(idx, 1);
-          saveState();
-          renderItemsEditor();
-          renderPreview();
-        });
-
-        card.append(top, nums, subEl);
-        container.appendChild(card);
-      });
-    }
-
-    function addSummaryRow(parent, label, value, extraClass = "") {
-      const row = document.createElement("div");
-      row.className = `summary-row ${extraClass}`.trim();
-      const l = document.createElement("span");
-      l.textContent = label;
-      const v = document.createElement("span");
-      v.textContent = value;
-      row.append(l, v);
-      parent.appendChild(row);
-    }
-
-    function renderPreview() {
-      const validUntil = addDaysISO(state.quoteDate, state.validDays);
-      const pMeta = document.getElementById("pMeta");
-      pMeta.innerHTML = "";
-      [
-        `編號：${state.quoteNo || "—"}`,
-        `報價日期：${state.quoteDate || "—"}`,
-        `有效期限：${validUntil || "—"}`
-      ].forEach((line) => {
-        const div = document.createElement("div");
-        div.textContent = line;
-        pMeta.appendChild(div);
-      });
-
-      document.getElementById("pSenderName").textContent = state.senderName || "（未填寫）";
-      document.getElementById("pSenderDetail").textContent = state.senderDetail;
-      document.getElementById("pClientName").textContent = state.clientName || "（未填寫）";
-      document.getElementById("pClientDetail").textContent = state.clientDetail;
-
-      const tbody = document.getElementById("pItemsBody");
-      tbody.innerHTML = "";
-      state.items.forEach((it, i) => {
-        const tr = document.createElement("tr");
-        const lineSub = (Number(it.qty) || 0) * (Number(it.price) || 0);
-        const cells = [
-          { text: String(i + 1), cls: "center" },
-          { text: it.name || "（未命名項目）", cls: "" },
-          { text: String(it.qty || 0), cls: "num" },
-          { text: it.unit || "", cls: "center" },
-          { text: fmtMoney(Number(it.price) || 0), cls: "num" },
-          { text: fmtMoney(lineSub), cls: "num" }
-        ];
-        cells.forEach((c) => {
-          const td = document.createElement("td");
-          if (c.cls) td.className = c.cls;
-          td.textContent = c.text;
-          tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
-      });
-
-      const t = calcTotals();
-      const summary = document.getElementById("pSummary");
-      summary.innerHTML = "";
-      addSummaryRow(summary, "項目小計", fmtMoney(t.subtotal));
-      if (t.discountAmount > 0) {
-        const dLabel = state.discountType === "percent"
-          ? `折扣（${state.discountValue}%）`
-          : "專案折讓";
-        addSummaryRow(summary, dLabel, `- ${fmtMoney(t.discountAmount)}`);
-      }
-      if (state.taxEnabled) {
-        addSummaryRow(summary, `稅額（${state.taxRate}%）`, fmtMoney(t.taxAmount));
-      } else {
-        addSummaryRow(summary, "稅額", "未稅 / 免稅");
-      }
-      addSummaryRow(summary, state.taxEnabled ? "含稅總計" : "報價總計", fmtMoney(t.grandTotal), "total");
-      if (t.depPct > 0 && t.depPct < 100) {
-        addSummaryRow(summary, `訂金 (${t.depPct}%) / 尾款 (${100 - t.depPct}%)`, `${fmtMoney(t.depositAmount)} / ${fmtMoney(t.balanceAmount)}`, "deposit");
-      }
-
-      document.getElementById("pNotes").textContent = state.notes
-        ? `備註與付款條款：\n${state.notes}`
-        : "";
-    }
-
-    function bindStaticInputs() {
-      const textFields = ["quoteNo", "quoteDate", "validDays", "senderName", "senderDetail", "clientName", "clientDetail", "discountValue", "taxRate", "depositPercent", "notes"];
-      textFields.forEach((id) => {
-        document.getElementById(id).addEventListener("input", (e) => {
-          state[id] = e.target.value;
-          saveState();
-          renderPreview();
-        });
-      });
-
-      document.getElementById("discountType").addEventListener("change", (e) => {
-        state.discountType = e.target.value;
-        document.getElementById("discountValue").disabled = state.discountType === "none";
-        saveState();
-        renderPreview();
-      });
-
-      document.getElementById("taxEnabled").addEventListener("change", (e) => {
-        state.taxEnabled = e.target.checked;
-        document.getElementById("taxRate").disabled = !state.taxEnabled;
-        saveState();
-        renderPreview();
-      });
-
-      document.querySelectorAll(".chip[data-tpl]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const tpl = NOTE_TEMPLATES[btn.dataset.tpl];
-          if (!tpl) return;
-          state.notes = tpl;
-          document.getElementById("notes").value = tpl;
-          saveState();
-          renderPreview();
-          showToast("已套用條款範本");
-        });
-      });
-    }
-
-    function buildLineMessage() {
-      const t = calcTotals();
-      const validUntil = addDaysISO(state.quoteDate, state.validDays);
-      const lines = [
-        `您好，附上本次專案報價摘要：`,
-        `────────────────`,
-        `報價編號：${state.quoteNo}`,
-        `客戶名稱：${state.clientName}`,
-        `有效期限：${validUntil}`,
-        `────────────────`
-      ];
-      state.items.forEach((it, idx) => {
-        const sub = (Number(it.qty) || 0) * (Number(it.price) || 0);
-        lines.push(`${idx + 1}. ${it.name}（${it.qty}${it.unit}） ${fmtMoney(sub)}`);
-      });
-      lines.push(`────────────────`);
-      if (t.discountAmount > 0) lines.push(`折扣：- ${fmtMoney(t.discountAmount)}`);
-      lines.push(state.taxEnabled ? `稅額 (${state.taxRate}%)：${fmtMoney(t.taxAmount)}` : `稅別：未稅 / 免稅`);
-      lines.push(`報價總計：${fmtMoney(t.grandTotal)}`);
-      if (t.depPct > 0 && t.depPct < 100) {
-        lines.push(`訂金 (${t.depPct}%)：${fmtMoney(t.depositAmount)}｜尾款：${fmtMoney(t.balanceAmount)}`);
-      }
-      lines.push(`────────────────`, `如有任何需要調整的地方歡迎隨時討論，謝謝！\n${state.senderName}`);
-      return lines.join("\n");
-    }
-
-    async function copyText(text) {
-      try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(text);
-        } else {
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand("copy");
-          ta.remove();
-        }
-        showToast("已複製 LINE 報價摘要！");
-      } catch (_) {
-        showToast("複製失敗，請改用瀏覽器列印或手動複製");
-      }
-    }
-
-    document.getElementById("btnAddItem").addEventListener("click", () => {
-      state.items.push({ name: "", qty: 1, unit: "式", price: 0 });
-      saveState();
-      renderItemsEditor();
-      renderPreview();
-    });
-
-    document.getElementById("btnPrint").addEventListener("click", () => {
-      window.print();
-    });
-
-    document.getElementById("btnCopyLine").addEventListener("click", () => {
-      copyText(buildLineMessage());
-    });
-
-    document.getElementById("btnReset").addEventListener("click", () => {
-      state = makeDefaultState();
-      saveState();
-      syncStaticInputs();
-      renderItemsEditor();
-      renderPreview();
-      showToast("已載入範例資料");
-    });
-
-    document.getElementById("btnExportJson").addEventListener("click", () => {
-      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${state.quoteNo || "quotation"}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast("已匯出報價單 JSON 檔");
-    });
-
-    const importFile = document.getElementById("importFile");
-    document.getElementById("btnImportJson").addEventListener("click", () => importFile.click());
-    importFile.addEventListener("change", (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const parsed = JSON.parse(String(reader.result));
-          if (!parsed || !Array.isArray(parsed.items)) throw new Error("invalid");
-          state = { ...makeDefaultState(), ...parsed };
-          saveState();
-          syncStaticInputs();
-          renderItemsEditor();
-          renderPreview();
-          showToast("已成功匯入報價單");
-        } catch (_) {
-          showToast("JSON 格式錯誤，無法匯入");
-        }
-        importFile.value = "";
-      };
-      reader.readAsText(file, "UTF-8");
-    });
-
-    syncStaticInputs();
-    renderItemsEditor();
-    renderPreview();
-    bindStaticInputs();
-  </script>
-</body>
-</html>
+
+def format_plan_report(plan: Dict, applied: bool = False) -> str:
+    """產生易讀的統計與搬移預覽報告文字。"""
+    mode_label = "已完成整理" if applied else "預覽模式（尚未更動任何檔案）"
+    lines = [
+        "=" * 56,
+        f"CleanBox 整理報告 — {mode_label}",
+        f"目標資料夾：{plan['target_dir']}",
+        f"報告時間：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "=" * 56,
+        f"掃描檔案數：{plan['total_files']} 個（總大小 {format_size(plan['total_bytes'])}）",
+        f"略過暫存／系統檔：{plan['skipped_files']} 個",
+        f"發現重複內容：{plan['dup_groups']} 組，共 {plan['dup_count']} 個重複檔"
+        f"（可釋放 {format_size(plan['dup_bytes'])}）",
+        "",
+        "【分類統計】",
+    ]
+    if not plan["category_stats"]:
+        lines.append("  （目前最外層沒有需要整理的檔案）")
+    else:
+        for cat, stat in plan["category_stats"].items():
+            lines.append(f"  - {cat:<22} {stat['count']:>4} 個  ({format_size(stat['bytes'])})")
+
+    if plan["moves"]:
+        lines.append("")
+        lines.append("【搬移明細（前 30 筆）】")
+        for m in plan["moves"][:30]:
+            tag = "[重複]" if m["is_duplicate"] else "[分類]"
+            lines.append(f"  {tag} {m['name']}  →  {m['dest_rel']}")
+        if len(plan["moves"]) > 30:
+            lines.append(f"  ……還有 {len(plan['moves']) - 30} 個檔案")
+
+    lines.append("=" * 56)
+    return "\n".join(lines)
+
+
+def load_history(target_dir: Path) -> List[Dict]:
+    history_path = target_dir / HISTORY_FILE
+    if not history_path.exists():
+        return []
+    try:
+        data = json.loads(history_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_history(target_dir: Path, history: List[Dict]) -> None:
+    history_path = target_dir / HISTORY_FILE
+    history_path.write_text(
+        json.dumps(history, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def apply_plan(plan: Dict) -> Tuple[int, List[str]]:
+    """實際執行搬移並寫入還原紀錄。"""
+    target_dir = Path(plan["target_dir"])
+    if not plan["moves"]:
+        return 0, []
+
+    executed: List[Dict] = []
+    errors: List[str] = []
+    created_dirs: set = set()
+
+    for m in plan["moves"]:
+        src = Path(m["src"])
+        dst = Path(m["dst"])
+        try:
+            # 紀錄本次新建的資料夾，方便一鍵還原時清除空資料夾
+            rel_parts = dst.parent.relative_to(target_dir).parts
+            cur = target_dir
+            for part in rel_parts:
+                cur = cur / part
+                if not cur.exists():
+                    created_dirs.add(str(cur))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+
+            # 實際搬移前再次確認目標不存在，確保絕不覆蓋
+            final_dst = dst
+            idx = 1
+            while final_dst.exists():
+                final_dst = dst.with_name(f"{dst.stem} ({idx}){dst.suffix}")
+                idx += 1
+
+            shutil.move(str(src), str(final_dst))
+            executed.append({"src": str(src), "dst": str(final_dst)})
+        except OSError as e:
+            errors.append(f"{src.name} 搬移失敗：{e}")
+
+    if executed:
+        history = load_history(target_dir)
+        history.append({
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "moves": executed,
+            "created_dirs": sorted(created_dirs, key=len, reverse=True),
+        })
+        save_history(target_dir, history)
+
+    return len(executed), errors
+
+
+def undo_last_run(target_dir: Path) -> Tuple[int, List[str]]:
+    """一鍵還原最近一次整理操作，並清理已變空的資料夾。"""
+    history = load_history(target_dir)
+    if not history:
+        return 0, ["找不到可供還原的操作紀錄。"]
+
+    last_run = history.pop()
+    restored = 0
+    errors: List[str] = []
+
+    for item in reversed(last_run.get("moves", [])):
+        src = Path(item["src"])
+        dst = Path(item["dst"])
+        if not dst.exists():
+            errors.append(f"找不到要還原的檔案：{dst.name}")
+            continue
+        try:
+            src.parent.mkdir(parents=True, exist_ok=True)
+            restore_target = src
+            idx = 1
+            while restore_target.exists():
+                restore_target = src.with_name(f"{src.stem}_還原{idx}{src.suffix}")
+                idx += 1
+            shutil.move(str(dst), str(restore_target))
+            restored += 1
+        except OSError as e:
+            errors.append(f"還原 {dst.name} 失敗：{e}")
+
+    # 由深到淺移除本次建立且已變空的資料夾
+    for d_str in last_run.get("created_dirs", []):
+        d = Path(d_str)
+        try:
+            if d.exists() and d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+        except OSError:
+            pass
+
+    if history:
+        save_history(target_dir, history)
+    else:
+        history_path = target_dir / HISTORY_FILE
+        if history_path.exists():
+            history_path.unlink()
+
+    return restored, errors
+
+
+def write_report_file(target_dir: Path, content: str) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_path = target_dir / f"{REPORT_PREFIX}{stamp}.txt"
+    report_path.write_text(content, encoding="utf-8")
+    return report_path
+
+
+def run_interactive(script_path: Optional[Path]) -> None:
+    """互動式中文選單，直接執行 python cleanbox.py 就能使用。"""
+    default_downloads = Path.home() / "Downloads"
+    print("\n歡迎使用 CleanBox 下載資料夾整理神器！")
+    raw_path = input(f"請輸入要整理的資料夾路徑（直接按 Enter 使用 {default_downloads}）：").strip()
+    target_dir = Path(raw_path.strip('"').strip("'")).expanduser() if raw_path else default_downloads
+
+    if not target_dir.exists() or not target_dir.is_dir():
+        print(f"錯誤：找不到資料夾「{target_dir}」")
+        sys.exit(1)
+
+    while True:
+        print(f"\n目前資料夾：{target_dir}")
+        print("1. 預覽整理結果（不移動檔案）")
+        print("2. 正式整理（依類別分類 ＋ 重複檔集中）")
+        print("3. 正式整理（依類別 + 年月 YYYY-MM 分類 ＋ 重複檔集中）")
+        print("4. 一鍵還原上一次整理")
+        print("0. 離開")
+        choice = input("請輸入選項（0-4）：").strip()
+
+        if choice == "0":
+            print("已離開 CleanBox。")
+            break
+        elif choice == "1":
+            plan = scan_folder(target_dir, by_month=False, script_path=script_path)
+            print("\n" + format_plan_report(plan, applied=False))
+        elif choice in ("2", "3"):
+            by_month = choice == "3"
+            plan = scan_folder(target_dir, by_month=by_month, script_path=script_path)
+            print("\n" + format_plan_report(plan, applied=False))
+            if not plan["moves"]:
+                continue
+            confirm = input("確定要執行以上搬移嗎？（輸入 y 確認，其他鍵取消）：").strip().lower()
+            if confirm == "y":
+                count, errs = apply_plan(plan)
+                print(f"完成！已整理 {count} 個檔案（隨時可用選項 4 一鍵還原）。")
+                if plan["dup_count"] > 0:
+                    print(f"重複檔已集中移到「{DUP_FOLDER}」，請確認後再自行決定是否刪除。")
+                for err in errs:
+                    print(f"  [注意] {err}")
+            else:
+                print("已取消，未更動任何檔案。")
+        elif choice == "4":
+            restored, errs = undo_last_run(target_dir)
+            print(f"已還原 {restored} 個檔案。")
+            for err in errs:
+                print(f"  [注意] {err}")
+        else:
+            print("無效選項，請輸入 0～4。")
+
+
+def main() -> None:
+    script_path = Path(__file__).resolve() if "__file__" in globals() else None
+    parser = argparse.ArgumentParser(
+        description="CleanBox — 下載資料夾一鍵自動分類與去重複整理神器"
+    )
+    parser.add_argument(
+        "--path",
+        type=str,
+        default=None,
+        help="目標資料夾路徑（未指定參數時將進入互動模式）",
+    )
+    parser.add_argument(
+        "--by-month",
+        action="store_true",
+        help="分類後再依檔案修改年月（YYYY-MM）建立子資料夾",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="正式執行搬移（未加此參數預設為預覽模式，不會動到檔案）",
+    )
+    parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="一鍵還原上一次整理操作",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="將整理報告另存為文字檔",
+    )
+
+    if len(sys.argv) == 1:
+        run_interactive(script_path)
+        return
+
+    args = parser.parse_args()
+    target_dir = Path(args.path).expanduser() if args.path else Path.home() / "Downloads"
+    if not target_dir.exists() or not target_dir.is_dir():
+        print(f"錯誤：找不到資料夾「{target_dir}」", file=sys.stderr)
+        sys.exit(1)
+
+    if args.undo:
+        restored, errs = undo_last_run(target_dir)
+        print(f"已還原 {restored} 個檔案。")
+        for err in errs:
+            print(f"  [注意] {err}")
+        return
+
+    plan = scan_folder(target_dir, by_month=args.by_month, script_path=script_path)
+    if args.apply:
+        count, errs = apply_plan(plan)
+        report = format_plan_report(plan, applied=True)
+        print(report)
+        print(f"實際搬移成功：{count} 個檔案。")
+        if plan["dup_count"] > 0:
+            print(f"重複檔已集中到「{DUP_FOLDER}」，請確認無誤後再手動刪除以釋放空間。")
+        for err in errs:
+            print(f"  [注意] {err}")
+    else:
+        report = format_plan_report(plan, applied=False)
+        print(report)
+        print("提示：目前僅為預覽。加上 --apply 參數才會正式移動檔案。")
+
+    if args.report:
+        rp = write_report_file(target_dir, report)
+        print(f"報告已儲存至：{rp}")
+
+
+if __name__ == "__main__":
+    main()
