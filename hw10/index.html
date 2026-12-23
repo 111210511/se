@@ -1,0 +1,1045 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuoteSnap — 一鍵報價單生成器</title>
+  <style>
+    :root {
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #cbd5e1;
+      --danger: #dc2626;
+      --success: #059669;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    /* 頂部工具列 */
+    .topbar {
+      background: #0f172a;
+      color: #fff;
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      letter-spacing: 0.5px;
+    }
+
+    .save-status {
+      font-size: 0.8rem;
+      color: #94a3b8;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    button {
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 7px 13px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      transition: 0.15s ease;
+      font-family: inherit;
+    }
+
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-success { background: var(--success); color: #fff; }
+    .btn-success:hover { background: #047857; }
+    .btn-light { background: #e2e8f0; color: var(--text); }
+    .btn-light:hover { background: #cbd5e1; }
+    .btn-outline { background: transparent; color: #fff; border-color: #475569; }
+    .btn-outline:hover { background: #1e293b; }
+    .btn-danger-ghost { background: transparent; color: var(--danger); padding: 4px 8px; }
+    .btn-danger-ghost:hover { background: #fee2e2; }
+
+    /* 主版面：左編輯、右預覽 */
+    .workspace {
+      max-width: 1440px;
+      margin: 20px auto;
+      padding: 0 16px 40px;
+      display: grid;
+      grid-template-columns: minmax(340px, 460px) 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    .panel {
+      background: var(--card);
+      border-radius: 12px;
+      padding: 18px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+    }
+
+    .section-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      margin: 18px 0 10px;
+      padding-bottom: 6px;
+      border-bottom: 2px solid #e2e8f0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .section-title:first-child { margin-top: 0; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 10px;
+    }
+
+    label {
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    input[type="date"],
+    select,
+    textarea {
+      width: 100%;
+      padding: 7px 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.9rem;
+      font-family: inherit;
+      color: var(--text);
+      background: #fff;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      outline: 2px solid rgba(29, 78, 216, 0.25);
+      border-color: var(--primary);
+    }
+
+    textarea { resize: vertical; min-height: 76px; }
+
+    /* 項目編輯卡片 */
+    .item-card {
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      background: #f8fafc;
+    }
+
+    .item-card-top {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+
+    .item-card-nums {
+      display: grid;
+      grid-template-columns: 1fr 0.9fr 1.3fr;
+      gap: 6px;
+    }
+
+    .item-card-sub {
+      margin-top: 6px;
+      text-align: right;
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .template-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .chip {
+      font-size: 0.78rem;
+      padding: 4px 9px;
+      background: #eff6ff;
+      color: var(--primary);
+      border: 1px solid #bfdbfe;
+      border-radius: 999px;
+    }
+
+    .chip:hover { background: #dbeafe; }
+
+    .checkbox-inline {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    /* A4 報價單預覽區 */
+    .preview-wrapper {
+      background: var(--card);
+      border-radius: 12px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+      padding: 40px 44px;
+      min-height: 860px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .quote-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 3px solid var(--primary);
+      padding-bottom: 18px;
+      margin-bottom: 24px;
+      gap: 16px;
+    }
+
+    .quote-title {
+      font-size: 1.9rem;
+      font-weight: 800;
+      color: var(--primary);
+      margin: 0 0 4px;
+      letter-spacing: 1px;
+    }
+
+    .quote-subtitle {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+      letter-spacing: 2px;
+    }
+
+    .quote-meta {
+      text-align: right;
+      font-size: 0.88rem;
+      line-height: 1.7;
+    }
+
+    .quote-parties {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin-bottom: 24px;
+      font-size: 0.9rem;
+    }
+
+    .party-box {
+      background: #f8fafc;
+      border-radius: 8px;
+      padding: 12px 14px;
+      border: 1px solid #e2e8f0;
+    }
+
+    .party-label {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-weight: 700;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+
+    .party-name {
+      font-size: 1.02rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+
+    .party-detail {
+      color: #334155;
+      white-space: pre-line;
+      font-size: 0.86rem;
+    }
+
+    table.quote-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 20px;
+      font-size: 0.9rem;
+    }
+
+    table.quote-table th {
+      background: #0f172a;
+      color: #fff;
+      text-align: left;
+      padding: 9px 10px;
+      font-weight: 600;
+    }
+
+    table.quote-table td {
+      padding: 10px;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+    }
+
+    .num { text-align: right !important; white-space: nowrap; }
+    .center { text-align: center !important; white-space: nowrap; }
+
+    .summary-area {
+      display: flex;
+      justify-content: flex-end;
+      margin-bottom: 26px;
+    }
+
+    .summary-box {
+      width: 310px;
+      font-size: 0.92rem;
+    }
+
+    .summary-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 5px 4px;
+      border-bottom: 1px dashed #e2e8f0;
+    }
+
+    .summary-row.total {
+      border-top: 2px solid #0f172a;
+      border-bottom: 2px solid #0f172a;
+      font-size: 1.15rem;
+      font-weight: 800;
+      color: var(--primary);
+      padding: 10px 4px;
+      margin-top: 4px;
+    }
+
+    .summary-row.deposit {
+      margin-top: 6px;
+      background: #eff6ff;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border-bottom: none;
+      font-weight: 600;
+      font-size: 0.88rem;
+    }
+
+    .notes-box {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid #cbd5e1;
+      font-size: 0.85rem;
+      color: #334155;
+      white-space: pre-line;
+    }
+
+    .signatures {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 40px;
+      margin-top: 32px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .sig-line {
+      border-top: 1px solid #94a3b8;
+      margin-top: 36px;
+      padding-top: 6px;
+    }
+
+    .watermark-footer {
+      text-align: center;
+      font-size: 0.75rem;
+      color: #94a3b8;
+      margin-top: 22px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: 0.2s ease;
+      z-index: 99;
+    }
+
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 960px) {
+      .workspace { grid-template-columns: 1fr; }
+      .preview-wrapper { padding: 24px 18px; min-height: auto; }
+      .quote-parties { grid-template-columns: 1fr; }
+    }
+
+    /* A4 列印／匯出 PDF 樣式 */
+    @page { size: A4; margin: 14mm; }
+    @media print {
+      body { background: #fff; }
+      .topbar, .editor-panel, .toast { display: none !important; }
+      .workspace {
+        display: block;
+        margin: 0;
+        padding: 0;
+        max-width: none;
+      }
+      .preview-wrapper {
+        box-shadow: none;
+        padding: 0;
+        border-radius: 0;
+        min-height: 260mm;
+      }
+      table.quote-table th {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .summary-row.deposit, .party-box {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>QuoteSnap 一鍵報價單生成器</h1>
+      <span class="save-status" id="saveStatus">就緒</span>
+    </div>
+    <div class="actions">
+      <button class="btn-outline" type="button" id="btnExportJson">匯出 JSON</button>
+      <button class="btn-outline" type="button" id="btnImportJson">匯入 JSON</button>
+      <input type="file" id="importFile" accept=".json" hidden />
+      <button class="btn-outline" type="button" id="btnReset">載入範例</button>
+      <button class="btn-success" type="button" id="btnCopyLine">複製 LINE 報價摘要</button>
+      <button class="btn-primary" type="button" id="btnPrint">列印 / 另存 PDF</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- 左側編輯區 -->
+    <section class="panel editor-panel">
+      <div class="section-title">報價單資訊</div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="quoteNo">報價單編號</label>
+          <input type="text" id="quoteNo" />
+        </div>
+        <div class="field">
+          <label for="validDays">有效天數（天）</label>
+          <input type="number" id="validDays" min="1" step="1" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="quoteDate">報價日期</label>
+        <input type="date" id="quoteDate" />
+      </div>
+
+      <div class="section-title">報價方（我方）</div>
+      <div class="field">
+        <label for="senderName">姓名／工作室／公司</label>
+        <input type="text" id="senderName" />
+      </div>
+      <div class="field">
+        <label for="senderDetail">聯絡方式／統編／匯款帳號</label>
+        <textarea id="senderDetail"></textarea>
+      </div>
+
+      <div class="section-title">客戶資訊（對方）</div>
+      <div class="field">
+        <label for="clientName">客戶名稱／公司抬頭</label>
+        <input type="text" id="clientName" />
+      </div>
+      <div class="field">
+        <label for="clientDetail">聯絡人／電話／統編／信箱</label>
+        <textarea id="clientDetail"></textarea>
+      </div>
+
+      <div class="section-title">
+        <span>報價項目明細</span>
+        <button class="btn-light" type="button" id="btnAddItem" style="padding:4px 10px;font-size:0.8rem;">＋ 新增項目</button>
+      </div>
+      <div id="itemsEditor"></div>
+
+      <div class="section-title">折扣、稅率與訂金</div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="discountType">折扣方式</label>
+          <select id="discountType">
+            <option value="none">無折扣</option>
+            <option value="percent">百分比折扣（%）</option>
+            <option value="fixed">固定折讓（元）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="discountValue">折扣數值</label>
+          <input type="number" id="discountValue" min="0" step="1" />
+        </div>
+      </div>
+      <div class="grid-2" style="align-items:end;">
+        <div class="field">
+          <label class="checkbox-inline" style="margin-bottom:6px;">
+            <input type="checkbox" id="taxEnabled" />
+            <span>外加稅額</span>
+          </label>
+          <input type="number" id="taxRate" min="0" max="100" step="0.5" placeholder="稅率 %" />
+        </div>
+        <div class="field">
+          <label for="depositPercent">訂金比例（%）</label>
+          <input type="number" id="depositPercent" min="0" max="100" step="5" />
+        </div>
+      </div>
+
+      <div class="section-title">備註與條款（可一鍵套用範本）</div>
+      <div class="template-chips">
+        <button type="button" class="chip" data-tpl="dev">軟體／網站開發</button>
+        <button type="button" class="chip" data-tpl="design">設計／攝影剪輯</button>
+        <button type="button" class="chip" data-tpl="tutor">課程／顧問服務</button>
+      </div>
+      <textarea id="notes" style="min-height:110px;"></textarea>
+    </section>
+
+    <!-- 右側即時 A4 預覽 -->
+    <section class="preview-wrapper" id="quotePreview">
+      <div class="quote-header">
+        <div>
+          <h2 class="quote-title">報價單</h2>
+          <p class="quote-subtitle">QUOTATION</p>
+        </div>
+        <div class="quote-meta" id="pMeta"></div>
+      </div>
+
+      <div class="quote-parties">
+        <div class="party-box">
+          <div class="party-label">報價方 From</div>
+          <div class="party-name" id="pSenderName"></div>
+          <div class="party-detail" id="pSenderDetail"></div>
+        </div>
+        <div class="party-box">
+          <div class="party-label">客戶方 To</div>
+          <div class="party-name" id="pClientName"></div>
+          <div class="party-detail" id="pClientDetail"></div>
+        </div>
+      </div>
+
+      <table class="quote-table">
+        <thead>
+          <tr>
+            <th class="center" style="width:46px;">項次</th>
+            <th>項目說明</th>
+            <th class="num" style="width:74px;">數量</th>
+            <th class="center" style="width:66px;">單位</th>
+            <th class="num" style="width:110px;">單價</th>
+            <th class="num" style="width:120px;">小計</th>
+          </tr>
+        </thead>
+        <tbody id="pItemsBody"></tbody>
+      </table>
+
+      <div class="summary-area">
+        <div class="summary-box" id="pSummary"></div>
+      </div>
+
+      <div class="notes-box" id="pNotes"></div>
+
+      <div class="signatures">
+        <div class="sig-line">報價方簽章 / 日期</div>
+        <div class="sig-line">客戶確認簽章（回簽即視同確認委託）/ 日期</div>
+      </div>
+
+      <div class="watermark-footer">本報價單由 QuoteSnap 免費版生成</div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const STORAGE_KEY = "quotesnap_draft_v1";
+
+    const NOTE_TEMPLATES = {
+      dev:
+        "1. 確認報價並支付訂金後正式啟動開發，預計工期 14 個工作天。\n" +
+        "2. 含 2 次版面與流程微調；超出原規格範圍之新需求將另行估價。\n" +
+        "3. 交付驗收後 7 日內結清尾款，並提供 30 天免費程式錯誤修正保固。",
+      design:
+        "1. 確認報價並支付訂金後排程製作，初稿將於 5 個工作天內提供。\n" +
+        "2. 本報價含 2 次修改，第 3 次起每次酌收調整費；結案結清尾款後交付原始檔。\n" +
+        "3. 作品完成後，報價方保留放入個人作品集展示之權利（若需保密請事先告知）。",
+      tutor:
+        "1. 本服務採預約排程制，如需調課或改期請於 24 小時前通知。\n" +
+        "2. 教材與講義電子檔僅供客戶內部學習使用，請勿未經授權公開轉載。\n" +
+        "3. 費用於首堂開始前匯款結清。"
+    };
+
+    function todayISO() {
+      const d = new Date();
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return `${y}-${m}-${day}`;
+    }
+
+    function addDaysISO(isoDate, days) {
+      const parts = (isoDate || todayISO()).split("-").map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return "";
+      const d = new Date(parts[0], parts[1] - 1, parts[2]);
+      d.setDate(d.getDate() + Math.max(0, Number(days) || 0));
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    }
+
+    function makeDefaultState() {
+      const today = todayISO();
+      return {
+        quoteNo: `Q${today.replaceAll("-", "")}-001`,
+        quoteDate: today,
+        validDays: 14,
+        senderName: "小明的數位工作室",
+        senderDetail: "聯絡信箱：hello@example.com\n聯絡電話：0912-345-678\n匯款帳號：（填寫銀行代碼與帳號）",
+        clientName: "某某有限公司",
+        clientDetail: "聯絡人：王先生\n聯絡電話：02-2345-6789\n統一編號：12345678",
+        items: [
+          { name: "品牌形象網站首頁設計與切版（含 RWD）", qty: 1, unit: "式", price: 18000 },
+          { name: "後台表單與 Email 通知串接", qty: 1, unit: "式", price: 6500 },
+          { name: "網域與主機部署設定", qty: 1, unit: "次", price: 2500 }
+        ],
+        discountType: "none",
+        discountValue: 0,
+        taxEnabled: true,
+        taxRate: 5,
+        depositPercent: 30,
+        notes: NOTE_TEMPLATES.dev
+      };
+    }
+
+    function fmtMoney(n) {
+      return `NT$ ${new Intl.NumberFormat("zh-TW").format(Math.round(n))}`;
+    }
+
+    let state = loadState();
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && Array.isArray(parsed.items)) {
+            return { ...makeDefaultState(), ...parsed };
+          }
+        }
+      } catch (_) {}
+      return makeDefaultState();
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        const t = new Date().toLocaleTimeString("zh-TW", { hour12: false });
+        document.getElementById("saveStatus").textContent = `已自動儲存 ${t}`;
+      } catch (_) {
+        document.getElementById("saveStatus").textContent = "無法儲存草稿";
+      }
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    function calcTotals() {
+      const subtotal = state.items.reduce(
+        (sum, it) => sum + (Number(it.qty) || 0) * (Number(it.price) || 0),
+        0
+      );
+      let discountAmount = 0;
+      const dVal = Math.max(0, Number(state.discountValue) || 0);
+      if (state.discountType === "percent") {
+        discountAmount = Math.round(subtotal * Math.min(100, dVal) / 100);
+      } else if (state.discountType === "fixed") {
+        discountAmount = Math.min(subtotal, dVal);
+      }
+      const afterDiscount = Math.max(0, subtotal - discountAmount);
+      const taxAmount = state.taxEnabled
+        ? Math.round(afterDiscount * Math.max(0, Number(state.taxRate) || 0) / 100)
+        : 0;
+      const grandTotal = afterDiscount + taxAmount;
+      const depPct = Math.min(100, Math.max(0, Number(state.depositPercent) || 0));
+      const depositAmount = Math.round(grandTotal * depPct / 100);
+      const balanceAmount = grandTotal - depositAmount;
+      return { subtotal, discountAmount, afterDiscount, taxAmount, grandTotal, depPct, depositAmount, balanceAmount };
+    }
+
+    function syncStaticInputs() {
+      document.getElementById("quoteNo").value = state.quoteNo;
+      document.getElementById("quoteDate").value = state.quoteDate;
+      document.getElementById("validDays").value = state.validDays;
+      document.getElementById("senderName").value = state.senderName;
+      document.getElementById("senderDetail").value = state.senderDetail;
+      document.getElementById("clientName").value = state.clientName;
+      document.getElementById("clientDetail").value = state.clientDetail;
+      document.getElementById("discountType").value = state.discountType;
+      document.getElementById("discountValue").value = state.discountValue;
+      document.getElementById("discountValue").disabled = state.discountType === "none";
+      document.getElementById("taxEnabled").checked = !!state.taxEnabled;
+      document.getElementById("taxRate").value = state.taxRate;
+      document.getElementById("taxRate").disabled = !state.taxEnabled;
+      document.getElementById("depositPercent").value = state.depositPercent;
+      document.getElementById("notes").value = state.notes;
+    }
+
+    function renderItemsEditor() {
+      const container = document.getElementById("itemsEditor");
+      container.innerHTML = "";
+      state.items.forEach((item, idx) => {
+        const card = document.createElement("div");
+        card.className = "item-card";
+
+        const top = document.createElement("div");
+        top.className = "item-card-top";
+
+        const nameInput = document.createElement("input");
+        nameInput.type = "text";
+        nameInput.placeholder = "項目名稱與說明";
+        nameInput.value = item.name;
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn-danger-ghost";
+        delBtn.textContent = "刪除";
+        delBtn.title = "刪除此項目";
+
+        top.append(nameInput, delBtn);
+
+        const nums = document.createElement("div");
+        nums.className = "item-card-nums";
+
+        const qtyInput = document.createElement("input");
+        qtyInput.type = "number";
+        qtyInput.min = "0";
+        qtyInput.step = "0.5";
+        qtyInput.placeholder = "數量";
+        qtyInput.value = item.qty;
+
+        const unitInput = document.createElement("input");
+        unitInput.type = "text";
+        unitInput.placeholder = "單位";
+        unitInput.value = item.unit;
+
+        const priceInput = document.createElement("input");
+        priceInput.type = "number";
+        priceInput.min = "0";
+        priceInput.step = "1";
+        priceInput.placeholder = "單價（元）";
+        priceInput.value = item.price;
+
+        nums.append(qtyInput, unitInput, priceInput);
+
+        const subEl = document.createElement("div");
+        subEl.className = "item-card-sub";
+        const updateSub = () => {
+          subEl.textContent = `小計：${fmtMoney((Number(item.qty) || 0) * (Number(item.price) || 0))}`;
+        };
+        updateSub();
+
+        nameInput.addEventListener("input", () => {
+          item.name = nameInput.value;
+          saveState();
+          renderPreview();
+        });
+        qtyInput.addEventListener("input", () => {
+          item.qty = qtyInput.value;
+          updateSub();
+          saveState();
+          renderPreview();
+        });
+        unitInput.addEventListener("input", () => {
+          item.unit = unitInput.value;
+          saveState();
+          renderPreview();
+        });
+        priceInput.addEventListener("input", () => {
+          item.price = priceInput.value;
+          updateSub();
+          saveState();
+          renderPreview();
+        });
+        delBtn.addEventListener("click", () => {
+          if (state.items.length === 1) {
+            showToast("至少需要保留一項報價明細");
+            return;
+          }
+          state.items.splice(idx, 1);
+          saveState();
+          renderItemsEditor();
+          renderPreview();
+        });
+
+        card.append(top, nums, subEl);
+        container.appendChild(card);
+      });
+    }
+
+    function addSummaryRow(parent, label, value, extraClass = "") {
+      const row = document.createElement("div");
+      row.className = `summary-row ${extraClass}`.trim();
+      const l = document.createElement("span");
+      l.textContent = label;
+      const v = document.createElement("span");
+      v.textContent = value;
+      row.append(l, v);
+      parent.appendChild(row);
+    }
+
+    function renderPreview() {
+      const validUntil = addDaysISO(state.quoteDate, state.validDays);
+      const pMeta = document.getElementById("pMeta");
+      pMeta.innerHTML = "";
+      [
+        `編號：${state.quoteNo || "—"}`,
+        `報價日期：${state.quoteDate || "—"}`,
+        `有效期限：${validUntil || "—"}`
+      ].forEach((line) => {
+        const div = document.createElement("div");
+        div.textContent = line;
+        pMeta.appendChild(div);
+      });
+
+      document.getElementById("pSenderName").textContent = state.senderName || "（未填寫）";
+      document.getElementById("pSenderDetail").textContent = state.senderDetail;
+      document.getElementById("pClientName").textContent = state.clientName || "（未填寫）";
+      document.getElementById("pClientDetail").textContent = state.clientDetail;
+
+      const tbody = document.getElementById("pItemsBody");
+      tbody.innerHTML = "";
+      state.items.forEach((it, i) => {
+        const tr = document.createElement("tr");
+        const lineSub = (Number(it.qty) || 0) * (Number(it.price) || 0);
+        const cells = [
+          { text: String(i + 1), cls: "center" },
+          { text: it.name || "（未命名項目）", cls: "" },
+          { text: String(it.qty || 0), cls: "num" },
+          { text: it.unit || "", cls: "center" },
+          { text: fmtMoney(Number(it.price) || 0), cls: "num" },
+          { text: fmtMoney(lineSub), cls: "num" }
+        ];
+        cells.forEach((c) => {
+          const td = document.createElement("td");
+          if (c.cls) td.className = c.cls;
+          td.textContent = c.text;
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+
+      const t = calcTotals();
+      const summary = document.getElementById("pSummary");
+      summary.innerHTML = "";
+      addSummaryRow(summary, "項目小計", fmtMoney(t.subtotal));
+      if (t.discountAmount > 0) {
+        const dLabel = state.discountType === "percent"
+          ? `折扣（${state.discountValue}%）`
+          : "專案折讓";
+        addSummaryRow(summary, dLabel, `- ${fmtMoney(t.discountAmount)}`);
+      }
+      if (state.taxEnabled) {
+        addSummaryRow(summary, `稅額（${state.taxRate}%）`, fmtMoney(t.taxAmount));
+      } else {
+        addSummaryRow(summary, "稅額", "未稅 / 免稅");
+      }
+      addSummaryRow(summary, state.taxEnabled ? "含稅總計" : "報價總計", fmtMoney(t.grandTotal), "total");
+      if (t.depPct > 0 && t.depPct < 100) {
+        addSummaryRow(summary, `訂金 (${t.depPct}%) / 尾款 (${100 - t.depPct}%)`, `${fmtMoney(t.depositAmount)} / ${fmtMoney(t.balanceAmount)}`, "deposit");
+      }
+
+      document.getElementById("pNotes").textContent = state.notes
+        ? `備註與付款條款：\n${state.notes}`
+        : "";
+    }
+
+    function bindStaticInputs() {
+      const textFields = ["quoteNo", "quoteDate", "validDays", "senderName", "senderDetail", "clientName", "clientDetail", "discountValue", "taxRate", "depositPercent", "notes"];
+      textFields.forEach((id) => {
+        document.getElementById(id).addEventListener("input", (e) => {
+          state[id] = e.target.value;
+          saveState();
+          renderPreview();
+        });
+      });
+
+      document.getElementById("discountType").addEventListener("change", (e) => {
+        state.discountType = e.target.value;
+        document.getElementById("discountValue").disabled = state.discountType === "none";
+        saveState();
+        renderPreview();
+      });
+
+      document.getElementById("taxEnabled").addEventListener("change", (e) => {
+        state.taxEnabled = e.target.checked;
+        document.getElementById("taxRate").disabled = !state.taxEnabled;
+        saveState();
+        renderPreview();
+      });
+
+      document.querySelectorAll(".chip[data-tpl]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tpl = NOTE_TEMPLATES[btn.dataset.tpl];
+          if (!tpl) return;
+          state.notes = tpl;
+          document.getElementById("notes").value = tpl;
+          saveState();
+          renderPreview();
+          showToast("已套用條款範本");
+        });
+      });
+    }
+
+    function buildLineMessage() {
+      const t = calcTotals();
+      const validUntil = addDaysISO(state.quoteDate, state.validDays);
+      const lines = [
+        `您好，附上本次專案報價摘要：`,
+        `────────────────`,
+        `報價編號：${state.quoteNo}`,
+        `客戶名稱：${state.clientName}`,
+        `有效期限：${validUntil}`,
+        `────────────────`
+      ];
+      state.items.forEach((it, idx) => {
+        const sub = (Number(it.qty) || 0) * (Number(it.price) || 0);
+        lines.push(`${idx + 1}. ${it.name}（${it.qty}${it.unit}） ${fmtMoney(sub)}`);
+      });
+      lines.push(`────────────────`);
+      if (t.discountAmount > 0) lines.push(`折扣：- ${fmtMoney(t.discountAmount)}`);
+      lines.push(state.taxEnabled ? `稅額 (${state.taxRate}%)：${fmtMoney(t.taxAmount)}` : `稅別：未稅 / 免稅`);
+      lines.push(`報價總計：${fmtMoney(t.grandTotal)}`);
+      if (t.depPct > 0 && t.depPct < 100) {
+        lines.push(`訂金 (${t.depPct}%)：${fmtMoney(t.depositAmount)}｜尾款：${fmtMoney(t.balanceAmount)}`);
+      }
+      lines.push(`────────────────`, `如有任何需要調整的地方歡迎隨時討論，謝謝！\n${state.senderName}`);
+      return lines.join("\n");
+    }
+
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        showToast("已複製 LINE 報價摘要！");
+      } catch (_) {
+        showToast("複製失敗，請改用瀏覽器列印或手動複製");
+      }
+    }
+
+    document.getElementById("btnAddItem").addEventListener("click", () => {
+      state.items.push({ name: "", qty: 1, unit: "式", price: 0 });
+      saveState();
+      renderItemsEditor();
+      renderPreview();
+    });
+
+    document.getElementById("btnPrint").addEventListener("click", () => {
+      window.print();
+    });
+
+    document.getElementById("btnCopyLine").addEventListener("click", () => {
+      copyText(buildLineMessage());
+    });
+
+    document.getElementById("btnReset").addEventListener("click", () => {
+      state = makeDefaultState();
+      saveState();
+      syncStaticInputs();
+      renderItemsEditor();
+      renderPreview();
+      showToast("已載入範例資料");
+    });
+
+    document.getElementById("btnExportJson").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${state.quoteNo || "quotation"}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("已匯出報價單 JSON 檔");
+    });
+
+    const importFile = document.getElementById("importFile");
+    document.getElementById("btnImportJson").addEventListener("click", () => importFile.click());
+    importFile.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result));
+          if (!parsed || !Array.isArray(parsed.items)) throw new Error("invalid");
+          state = { ...makeDefaultState(), ...parsed };
+          saveState();
+          syncStaticInputs();
+          renderItemsEditor();
+          renderPreview();
+          showToast("已成功匯入報價單");
+        } catch (_) {
+          showToast("JSON 格式錯誤，無法匯入");
+        }
+        importFile.value = "";
+      };
+      reader.readAsText(file, "UTF-8");
+    });
+
+    syncStaticInputs();
+    renderItemsEditor();
+    renderPreview();
+    bindStaticInputs();
+  </script>
+</body>
+</html>
