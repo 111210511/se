@@ -1,0 +1,12 @@
+{
+  "name": "hello-pkg-111210511",
+  "version": "1.0.0",
+  "description": "My first npm package for homework",
+  "main": "index.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/111210511/se.git",
+    "directory": "hw9"
+  }
+}
