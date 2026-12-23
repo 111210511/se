@@ -1,510 +1,1369 @@
-#!/usr/bin/env python3
-"""
-CleanBox — 下載資料夾一鍵自動分類與去重複整理神器
-僅使用 Python 標準函式庫（Python 3.8+），Windows / macOS / Linux 皆可直接執行。
-"""
-
-import argparse
-import hashlib
-import json
-import re
-import shutil
-import sys
-from collections import defaultdict
-from datetime import datetime
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-
-# ─── 分類規則（可自行擴充） ────────────────────────────────────
-CATEGORIES: Dict[str, Tuple[str, ...]] = {
-    "01_文件與報告": (
-        ".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".pages",
-    ),
-    "02_試算表與簡報": (
-        ".xls", ".xlsx", ".csv", ".ods", ".numbers",
-        ".ppt", ".pptx", ".odp", ".key",
-    ),
-    "03_圖片與設計": (
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
-        ".svg", ".ico", ".heic", ".tif", ".tiff", ".psd", ".ai", ".fig",
-    ),
-    "04_影音媒體": (
-        ".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm",
-        ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg",
-    ),
-    "05_壓縮檔": (
-        ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
-    ),
-    "06_安裝檔與執行檔": (
-        ".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".appimage", ".apk", ".iso",
-    ),
-    "07_程式與資料": (
-        ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css",
-        ".json", ".xml", ".yaml", ".yml", ".sql", ".java", ".c", ".cpp", ".rs", ".go",
-        ".ipynb", ".sh", ".bat", ".ps1", ".toml", ".ini",
-    ),
-    "08_電子書與字型": (
-        ".epub", ".mobi", ".azw3", ".ttf", ".otf", ".woff", ".woff2",
-    ),
-}
-OTHER_FOLDER = "09_其他檔案"
-DUP_FOLDER = "_重複檔案待確認"
-HISTORY_FILE = ".cleanbox_history.json"
-REPORT_PREFIX = "cleanbox_report_"
-
-# 自動略過的暫存檔／系統檔（避免動到下載到一半的檔案）
-IGNORE_SUFFIXES = (".crdownload", ".part", ".tmp", ".opdownload", ".download")
-IGNORE_NAMES = {".ds_store", "thumbs.db", "desktop.ini", HISTORY_FILE.lower()}
-
-# 偵測常見瀏覽器或系統自動命名的副本，例如：報告 (1).pdf、photo - Copy.jpg
-DUP_NAME_PATTERN = re.compile(
-    r"(\s*\(\d+\)|\s*-\s*copy(\s*\d*)?|\s*複製|\s*副本)+$", re.IGNORECASE
-)
-
-
-def format_size(num_bytes: int) -> str:
-    """將位元組轉為易讀單位。"""
-    value = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
-        value /= 1024
-    return f"{num_bytes} B"
-
-
-def calc_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
-    """分塊計算檔案 SHA-256 雜湊值，支援大型檔案不耗盡記憶體。"""
-    digest = hashlib.sha256()
-    with file_path.open("rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def get_category(file_path: Path) -> str:
-    """依副檔名決定分類資料夾名稱。"""
-    suffix = file_path.suffix.lower()
-    for folder, exts in CATEGORIES.items():
-        if suffix in exts:
-            return folder
-    return OTHER_FOLDER
-
-
-def should_ignore(file_path: Path, script_path: Optional[Path]) -> bool:
-    """判斷是否應該略過該檔案。"""
-    name_lower = file_path.name.lower()
-    if name_lower in IGNORE_NAMES:
-        return True
-    if name_lower.startswith("."):
-        return True
-    if name_lower.startswith(REPORT_PREFIX) and name_lower.endswith(".txt"):
-        return True
-    if any(name_lower.endswith(s) for s in IGNORE_SUFFIXES):
-        return True
-    if script_path is not None and file_path.resolve() == script_path.resolve():
-        return True
-    return False
-
-
-def choose_original(files: List[Path]) -> Tuple[Path, List[Path]]:
-    """
-    從一組內容完全相同的檔案中挑選要「保留」的原檔。
-    優先順序：
-      1. 檔名不包含 (1) / - Copy / 複製 / 副本 等副本標記
-      2. 較早的修改時間（mtime）
-      3. 較短的檔名
-      4. 字典序
-    """
-    def rank(p: Path) -> Tuple[int, float, int, str]:
-        looks_like_dup = 1 if DUP_NAME_PATTERN.search(p.stem) else 0
-        return (looks_like_dup, p.stat().st_mtime, len(p.name), p.name.lower())
-
-    ordered = sorted(files, key=rank)
-    return ordered[0], ordered[1:]
-
-
-def make_unique_path(dest: Path, reserved: set) -> Path:
-    """若目的地已存在同名檔案，自動加上 (1)、(2)... 避免覆蓋。"""
-    candidate = dest
-    counter = 1
-    while candidate.exists() or candidate.resolve() in reserved:
-        candidate = dest.with_name(f"{dest.stem} ({counter}){dest.suffix}")
-        counter += 1
-    reserved.add(candidate.resolve())
-    return candidate
-
-
-def scan_folder(
-    target_dir: Path,
-    by_month: bool = False,
-    script_path: Optional[Path] = None,
-) -> Dict:
-    """掃描目標資料夾最外層檔案，規劃分類與去重複搬移計畫（不實際更動檔案）。"""
-    files: List[Path] = []
-    skipped: List[Path] = []
-
-    for entry in sorted(target_dir.iterdir()):
-        if not entry.is_file():
-            continue
-        if should_ignore(entry, script_path):
-            skipped.append(entry)
-            continue
-        files.append(entry)
-
-    # 第一階段：依檔案大小分組（只有大小相同才算 SHA-256，大幅加速掃描）
-    size_groups: Dict[int, List[Path]] = defaultdict(list)
-    for f in files:
-        size_groups[f.stat().st_size].append(f)
-
-    hash_groups: Dict[Tuple[int, str], List[Path]] = defaultdict(list)
-    for size, group in size_groups.items():
-        if len(group) < 2:
-            continue
-        for f in group:
-            try:
-                file_hash = calc_sha256(f)
-                hash_groups[(size, file_hash)].append(f)
-            except OSError:
-                skipped.append(f)
-
-    dup_map: Dict[Path, Path] = {}  # 重複檔 -> 保留的原檔
-    dup_groups_count = 0
-    for (_, _), group in hash_groups.items():
-        if len(group) < 2:
-            continue
-        dup_groups_count += 1
-        keeper, duplicates = choose_original(group)
-        for dup in duplicates:
-            dup_map[dup] = keeper
-
-    # 規劃搬移清單
-    moves: List[Dict] = []
-    category_stats: Dict[str, Dict[str, int]] = defaultdict(lambda: {"count": 0, "bytes": 0})
-    reserved_targets: set = set()
-    dup_bytes = 0
-
-    for f in files:
-        f_size = f.stat().st_size
-        if f in dup_map:
-            dest_dir = target_dir / DUP_FOLDER
-            category_label = DUP_FOLDER
-            reason = f"與「{dup_map[f].name}」內容完全相同"
-            dup_bytes += f_size
-        else:
-            category = get_category(f)
-            if by_month:
-                month = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m")
-                dest_dir = target_dir / category / month
-                category_label = f"{category}/{month}"
-            else:
-                dest_dir = target_dir / category
-                category_label = category
-            reason = "自動分類"
-
-        planned_dest = make_unique_path(dest_dir / f.name, reserved_targets)
-        moves.append({
-            "src": str(f),
-            "dst": str(planned_dest),
-            "name": f.name,
-            "dest_rel": str(planned_dest.relative_to(target_dir)),
-            "size": f_size,
-            "category": category_label,
-            "is_duplicate": f in dup_map,
-            "reason": reason,
-        })
-        category_stats[category_label]["count"] += 1
-        category_stats[category_label]["bytes"] += f_size
-
-    return {
-        "target_dir": str(target_dir),
-        "total_files": len(files),
-        "skipped_files": len(skipped),
-        "dup_groups": dup_groups_count,
-        "dup_count": len(dup_map),
-        "dup_bytes": dup_bytes,
-        "total_bytes": sum(m["size"] for m in moves),
-        "category_stats": dict(sorted(category_stats.items())),
-        "moves": moves,
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CleanBox — 下載資料夾一鍵自動分類與去重複整理神器</title>
+  <style>
+    :root {
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --success: #059669;
+      --success-hover: #047857;
+      --warning: #d97706;
+      --danger: #dc2626;
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --soft-blue: #eff6ff;
+      --soft-amber: #fffbeb;
+      --soft-green: #ecfdf5;
+      --soft-red: #fef2f2;
     }
 
+    * { box-sizing: border-box; }
 
-def format_plan_report(plan: Dict, applied: bool = False) -> str:
-    """產生易讀的統計與搬移預覽報告文字。"""
-    mode_label = "已完成整理" if applied else "預覽模式（尚未更動任何檔案）"
-    lines = [
-        "=" * 56,
-        f"CleanBox 整理報告 — {mode_label}",
-        f"目標資料夾：{plan['target_dir']}",
-        f"報告時間：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        "=" * 56,
-        f"掃描檔案數：{plan['total_files']} 個（總大小 {format_size(plan['total_bytes'])}）",
-        f"略過暫存／系統檔：{plan['skipped_files']} 個",
-        f"發現重複內容：{plan['dup_groups']} 組，共 {plan['dup_count']} 個重複檔"
-        f"（可釋放 {format_size(plan['dup_bytes'])}）",
+    body {
+      margin: 0;
+      font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    .topbar {
+      background: #0f172a;
+      color: #fff;
+      padding: 14px 20px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.2);
+    }
+
+    .topbar-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #3b82f6, #06b6d4);
+      display: grid;
+      place-items: center;
+      font-size: 1.1rem;
+      flex-shrink: 0;
+    }
+
+    .brand h1 { margin: 0; font-size: 1.18rem; letter-spacing: 0.3px; }
+    .brand p { margin: 0; font-size: 0.78rem; color: #94a3b8; }
+
+    .top-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    button {
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      font-family: inherit;
+      transition: 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    button:disabled { opacity: 0.48; cursor: not-allowed; }
+
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-success { background: var(--success); color: #fff; }
+    .btn-success:hover:not(:disabled) { background: var(--success-hover); }
+    .btn-outline-dark { background: transparent; color: #e2e8f0; border-color: #475569; }
+    .btn-outline-dark:hover:not(:disabled) { background: #1e293b; }
+    .btn-light { background: #e2e8f0; color: var(--text); }
+    .btn-light:hover:not(:disabled) { background: #cbd5e1; }
+    .btn-danger-outline { background: #fff; color: var(--danger); border-color: #fecaca; }
+    .btn-danger-outline:hover:not(:disabled) { background: var(--soft-red); }
+
+    .container {
+      max-width: 1280px;
+      margin: 20px auto 48px;
+      padding: 0 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--card);
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+      border: 1px solid var(--border);
+    }
+
+    .mode-banner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      background: var(--soft-blue);
+      border-color: #bfdbfe;
+    }
+
+    .mode-banner.mode-preview { background: var(--soft-amber); border-color: #fde68a; }
+    .mode-banner.mode-demo { background: #f5f3ff; border-color: #ddd6fe; }
+
+    .mode-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .mode-desc { margin: 4px 0 0; font-size: 0.85rem; color: #334155; }
+
+    .badge {
+      display: inline-block;
+      font-size: 0.74rem;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .badge-blue { background: #dbeafe; color: #1d4ed8; }
+    .badge-amber { background: #fef3c7; color: #b45309; }
+    .badge-red { background: #fee2e2; color: #b91c1c; }
+    .badge-purple { background: #ede9fe; color: #6d28d9; }
+    .badge-gray { background: #f1f5f9; color: #475569; }
+
+    .control-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .control-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle input { width: 17px; height: 17px; accent-color: var(--primary); cursor: pointer; }
+
+    .folder-pill {
+      font-size: 0.84rem;
+      color: var(--muted);
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 8px;
+      max-width: 320px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .progress-wrap {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px 16px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-top: 12px;
+    }
+
+    .progress-wrap.show { display: flex; }
+
+    .progress-track {
+      width: 100%;
+      height: 8px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #2563eb, #06b6d4);
+      transition: width 0.15s ease;
+    }
+
+    .progress-label { font-size: 0.83rem; color: var(--muted); }
+
+    .result-banner {
+      display: none;
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+      margin-top: 12px;
+    }
+
+    .result-banner.show { display: block; }
+    .result-banner.success { background: var(--soft-green); border-color: #a7f3d0; color: #065f46; }
+    .result-banner.warn { background: var(--soft-amber); border-color: #fde68a; color: #92400e; }
+    .result-banner.error { background: var(--soft-red); border-color: #fecaca; color: #991b1b; }
+
+    .warn-list {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      font-size: 0.82rem;
+      color: #92400e;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+
+    .kpi-label { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
+    .kpi-value { font-size: 1.65rem; font-weight: 800; margin: 4px 0 2px; letter-spacing: -0.5px; }
+    .kpi-sub { font-size: 0.8rem; color: var(--muted); }
+    .kpi-dup .kpi-value { color: var(--warning); }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: minmax(280px, 370px) 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .card-title { margin: 0; font-size: 1rem; font-weight: 700; }
+
+    .chart-list { display: flex; flex-direction: column; gap: 11px; }
+    .chart-row { display: flex; flex-direction: column; gap: 4px; }
+    .chart-meta { display: flex; justify-content: space-between; font-size: 0.83rem; gap: 8px; }
+    .chart-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chart-count { color: var(--muted); white-space: nowrap; }
+    .bar-bg { height: 8px; background: #f1f5f9; border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--primary); border-radius: 999px; transition: width 0.25s ease; }
+    .bar-fill.is-dup { background: var(--warning); }
+
+    .filter-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+    .tab-group {
+      display: inline-flex;
+      background: #f1f5f9;
+      padding: 3px;
+      border-radius: 8px;
+      gap: 2px;
+    }
+
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 10px;
+      font-size: 0.8rem;
+      border-radius: 6px;
+    }
+
+    .tab-btn.active {
+      background: #fff;
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+
+    .search-input {
+      padding: 6px 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-family: inherit;
+      width: 210px;
+      max-width: 100%;
+    }
+
+    .search-input:focus {
+      outline: 2px solid rgba(37, 99, 235, 0.2);
+      border-color: var(--primary);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; min-width: 600px; }
+
+    th {
+      background: #f8fafc;
+      color: #475569;
+      text-align: left;
+      padding: 10px 12px;
+      font-weight: 700;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td { padding: 9px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
+    tr:last-child td { border-bottom: none; }
+    tr.is-dup-row { background: #fffdf5; }
+    tr.is-failed-row { background: var(--soft-red); }
+
+    .mono-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+      color: #334155;
+      word-break: break-all;
+    }
+
+    .num { text-align: right; white-space: nowrap; }
+    .empty-state { text-align: center; color: var(--muted); padding: 36px 16px; font-size: 0.9rem; }
+
+    details summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.95rem;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    details summary::-webkit-details-marker { display: none; }
+
+    .rule-grid {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+      gap: 10px;
+    }
+
+    .rule-item {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+
+    .rule-name { font-weight: 700; font-size: 0.86rem; margin-bottom: 4px; }
+    .rule-exts {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1.5;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.55);
+      display: none;
+      place-items: center;
+      padding: 16px;
+      z-index: 50;
+    }
+
+    .modal-backdrop.open { display: grid; }
+
+    .modal {
+      background: #fff;
+      border-radius: 14px;
+      max-width: 440px;
+      width: 100%;
+      padding: 22px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+    }
+
+    .modal h3 { margin: 0 0 10px; font-size: 1.1rem; }
+    .modal p { margin: 0 0 10px; font-size: 0.9rem; color: #334155; }
+
+    .modal-note {
+      background: var(--soft-amber);
+      border: 1px solid #fde68a;
+      color: #92400e;
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 0.84rem;
+      margin-bottom: 16px;
+    }
+
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 9px;
+      font-size: 0.88rem;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: 0.2s ease;
+      z-index: 80;
+    }
+
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 980px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .main-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 560px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .search-input { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">📦</div>
+        <div>
+          <h1>CleanBox 資料夾整理神器</h1>
+          <p>一鍵自動分類・兩階段 SHA-256 去重複・防覆蓋可還原（全本機執行，檔案不上傳）</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="btn-primary" id="btnRealDir">選擇資料夾（真實整理）</button>
+        <button type="button" class="btn-outline-dark" id="btnPreviewDir">唯讀預覽掃描</button>
+        <input type="file" id="previewInput" webkitdirectory multiple hidden />
+        <button type="button" class="btn-outline-dark" id="btnDemo">載入模擬範例</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card mode-banner" id="modeBanner">
+      <div>
+        <div class="mode-title-row">
+          <strong id="modeTitle">尚未選擇資料夾</strong>
+          <span class="badge badge-blue" id="modeBadge">待命</span>
+        </div>
+        <p class="mode-desc" id="modeDesc">
+          點選上方「選擇資料夾（真實整理）」可直接在本機建立分類資料夾並搬移檔案（支援桌面版 Chrome / Edge）；也可點「載入模擬範例」立即體驗完整流程。
+        </p>
+      </div>
+      <div class="folder-pill" id="targetFolderLabel">未載入資料夾</div>
+    </section>
+
+    <section class="card">
+      <div class="control-bar">
+        <div class="control-group">
+          <label class="toggle" for="byMonth">
+            <input type="checkbox" id="byMonth" />
+            <span>依類別 + 年月（YYYY-MM）建立子資料夾</span>
+          </label>
+          <button type="button" class="btn-light" id="btnRescan" disabled>重新掃描</button>
+        </div>
+        <div class="control-group">
+          <button type="button" class="btn-success" id="btnApply" disabled>正式整理並搬移</button>
+          <button type="button" class="btn-danger-outline" id="btnUndo" disabled>一鍵還原上一次</button>
+          <button type="button" class="btn-light" id="btnDownloadReport" disabled>下載報告 (.txt)</button>
+        </div>
+      </div>
+      <div class="progress-wrap" id="progressWrap">
+        <div class="progress-label" id="progressLabel">掃描中...</div>
+        <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+      </div>
+      <div class="result-banner" id="resultBanner"></div>
+      <ul class="warn-list" id="warnList" style="display:none;"></ul>
+    </section>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">掃描檔案數</div>
+        <div class="kpi-value" id="kpiTotal">0</div>
+        <div class="kpi-sub" id="kpiTotalSize">總大小 0 B</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">略過暫存／系統檔</div>
+        <div class="kpi-value" id="kpiSkipped">0</div>
+        <div class="kpi-sub">保護下載中與隱藏檔</div>
+      </div>
+      <div class="kpi-card kpi-dup">
+        <div class="kpi-label">發現重複檔案</div>
+        <div class="kpi-value" id="kpiDup">0</div>
+        <div class="kpi-sub" id="kpiDupSize">0 組・可釋放 0 B</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">分類目標資料夾</div>
+        <div class="kpi-value" id="kpiCats">0</div>
+        <div class="kpi-sub">不含既有空資料夾</div>
+      </div>
+    </section>
+
+    <section class="main-grid">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">分類統計</h2>
+        </div>
+        <div class="chart-list" id="chartBody">
+          <div class="empty-state">尚未有掃描資料</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">搬移計畫明細</h2>
+          <div class="filter-row">
+            <div class="tab-group" id="filterTabs">
+              <button type="button" class="tab-btn active" data-filter="all">全部</button>
+              <button type="button" class="tab-btn" data-filter="category">自動分類</button>
+              <button type="button" class="tab-btn" data-filter="dup">重複檔</button>
+            </div>
+            <input type="text" class="search-input" id="searchInput" placeholder="搜尋檔名或目標資料夾..." />
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:78px;">類型</th>
+                <th>原檔名</th>
+                <th class="num" style="width:92px;">大小</th>
+                <th>目標路徑</th>
+                <th>判斷說明</th>
+              </tr>
+            </thead>
+            <tbody id="tableBody">
+              <tr><td colspan="5" class="empty-state">請選擇資料夾或點選「載入模擬範例」開始掃描</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>
+          <span>分類規則與安全機制說明（點擊展開）</span>
+          <span class="badge badge-gray">共 8 大分類 + 其他 + 重複待確認</span>
+        </summary>
+        <div class="rule-grid" id="ruleGrid"></div>
+        <p class="mode-desc" style="margin-top:12px;">
+          安全原則：① 只掃描所選資料夾最外層檔案，不會動到既有子資料夾；② 自動略過 .crdownload / .part / .tmp / .DS_Store / Thumbs.db / 隱藏檔與報告檔；③ 先比對檔案大小，大小相同才計算 SHA-256 雜湊；④ 重複檔僅集中移至「_重複檔案待確認」，絕不直接刪除；⑤ 撞名自動加上 (1)、(2) 避免覆蓋；⑥ 每次搬移寫入 .cleanbox_history.json，支援一鍵還原。
+        </p>
+      </details>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal">
+      <h3 id="modalTitle">確定要執行整理嗎？</h3>
+      <p id="modalSummary"></p>
+      <div class="modal-note" id="modalDupNote"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-light" id="modalCancel">取消</button>
+        <button type="button" class="btn-success" id="modalConfirm">確定搬移</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    "use strict";
+
+    // ─── 分類與安全規則（與 cleanbox.py 一致） ─────────────────────────
+    const CATEGORIES = {
+      "01_文件與報告": [".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".pages"],
+      "02_試算表與簡報": [".xls", ".xlsx", ".csv", ".ods", ".numbers", ".ppt", ".pptx", ".odp", ".key"],
+      "03_圖片與設計": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico", ".heic", ".tif", ".tiff", ".psd", ".ai", ".fig"],
+      "04_影音媒體": [".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg"],
+      "05_壓縮檔": [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz"],
+      "06_安裝檔與執行檔": [".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".appimage", ".apk", ".iso"],
+      "07_程式與資料": [".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".json", ".xml", ".yaml", ".yml", ".sql", ".java", ".c", ".cpp", ".rs", ".go", ".ipynb", ".sh", ".bat", ".ps1", ".toml", ".ini"],
+      "08_電子書與字型": [".epub", ".mobi", ".azw3", ".ttf", ".otf", ".woff", ".woff2"]
+    };
+    const OTHER_FOLDER = "09_其他檔案";
+    const DUP_FOLDER = "_重複檔案待確認";
+    const HISTORY_FILE = ".cleanbox_history.json";
+    const REPORT_PREFIX = "cleanbox_report_";
+    const MAX_HASH_BYTES = 300 * 1024 * 1024; // 300 MB 上限，避免瀏覽器記憶體耗盡
+
+    const IGNORE_SUFFIXES = [".crdownload", ".part", ".tmp", ".opdownload", ".download"];
+    const IGNORE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini", HISTORY_FILE.toLowerCase()]);
+    const DUP_NAME_PATTERN = /(\s*\(\d+\)|\s*-\s*copy(\s*\d*)?|\s*複製|\s*副本)+$/i;
+
+    const supportsFSA = typeof window.showDirectoryPicker === "function" && window.isSecureContext;
+
+    // ─── 應用程式狀態 ────────────────────────────────────────────────
+    const app = {
+      mode: "none",              // "none" | "real" | "preview" | "demo"
+      folderName: "",
+      dirHandle: null,           // FileSystemDirectoryHandle（real 模式）
+      previewFiles: [],          // File[]（preview 模式）
+      demo: null,                // { topFiles, subFiles, history }（demo 模式）
+      plan: null,
+      lastActionMode: "preview", // "preview" | "applied"
+      lastReportText: "",
+      hasHistory: false,
+      filter: "all",
+      search: ""
+    };
+
+    // ─── 工具函式 ────────────────────────────────────────────────────
+    function splitName(filename) {
+      const idx = filename.lastIndexOf(".");
+      if (idx <= 0) return { stem: filename, suffix: "" };
+      return { stem: filename.slice(0, idx), suffix: filename.slice(idx) };
+    }
+
+    function formatSize(bytes) {
+      let val = Number(bytes) || 0;
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      for (let i = 0; i < units.length; i++) {
+        if (val < 1024 || i === units.length - 1) {
+          return i === 0 ? `${Math.round(val)} ${units[i]}` : `${val.toFixed(2)} ${units[i]}`;
+        }
+        val /= 1024;
+      }
+      return `${bytes} B`;
+    }
+
+    function formatDateTime(date = new Date()) {
+      const p = (n) => String(n).padStart(2, "0");
+      return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
+    }
+
+    function formatStamp(date = new Date()) {
+      const p = (n) => String(n).padStart(2, "0");
+      return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}_${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+    }
+
+    function formatYearMonth(ms) {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    }
+
+    function getCategory(filename) {
+      const suffix = splitName(filename).suffix.toLowerCase();
+      for (const [folder, exts] of Object.entries(CATEGORIES)) {
+        if (exts.includes(suffix)) return folder;
+      }
+      return OTHER_FOLDER;
+    }
+
+    function shouldIgnore(filename) {
+      const lower = filename.toLowerCase();
+      if (IGNORE_NAMES.has(lower)) return true;
+      if (lower.startsWith(".")) return true;
+      if (lower.startsWith(REPORT_PREFIX) && lower.endsWith(".txt")) return true;
+      if (IGNORE_SUFFIXES.some((s) => lower.endsWith(s))) return true;
+      return false;
+    }
+
+    function chooseOriginal(items) {
+      const ordered = [...items].sort((a, b) => {
+        const aDup = DUP_NAME_PATTERN.test(splitName(a.name).stem) ? 1 : 0;
+        const bDup = DUP_NAME_PATTERN.test(splitName(b.name).stem) ? 1 : 0;
+        if (aDup !== bDup) return aDup - bDup;
+        if (a.lastModified !== b.lastModified) return a.lastModified - b.lastModified;
+        if (a.name.length !== b.name.length) return a.name.length - b.name.length;
+        const al = a.name.toLowerCase();
+        const bl = b.name.toLowerCase();
+        return al < bl ? -1 : al > bl ? 1 : 0;
+      });
+      return { keeper: ordered[0], duplicates: ordered.slice(1) };
+    }
+
+    function makeUniqueName(filename, existingSet, reservedSet) {
+      const { stem, suffix } = splitName(filename);
+      let candidate = filename;
+      let counter = 1;
+      while (existingSet.has(candidate.toLowerCase()) || reservedSet.has(candidate.toLowerCase())) {
+        candidate = `${stem} (${counter})${suffix}`;
+        counter += 1;
+      }
+      reservedSet.add(candidate.toLowerCase());
+      return candidate;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => el.classList.remove("show"), 2500);
+    }
+
+    function setProgress(show, label = "", pct = 0) {
+      const wrap = document.getElementById("progressWrap");
+      wrap.classList.toggle("show", show);
+      if (show) {
+        document.getElementById("progressLabel").textContent = label;
+        document.getElementById("progressBar").style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      }
+    }
+
+    function setBanner(type, text) {
+      const el = document.getElementById("resultBanner");
+      if (!text) {
+        el.className = "result-banner";
+        el.textContent = "";
+        return;
+      }
+      el.className = `result-banner show ${type}`;
+      el.textContent = text;
+    }
+
+    function setWarnings(warnings) {
+      const ul = document.getElementById("warnList");
+      ul.innerHTML = "";
+      if (!warnings || !warnings.length) {
+        ul.style.display = "none";
+        return;
+      }
+      warnings.forEach((w) => {
+        const li = document.createElement("li");
+        li.textContent = w;
+        ul.appendChild(li);
+      });
+      ul.style.display = "block";
+    }
+
+    async function calcSha256Hex(file) {
+      const buffer = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest("SHA-256", buffer);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+
+    // ─── File System Access API 輔助 ─────────────────────────────────
+    async function listExistingNames(rootDir, parts) {
+      const names = new Set();
+      try {
+        let cur = rootDir;
+        for (const part of parts) {
+          cur = await cur.getDirectoryHandle(part, { create: false });
+        }
+        for await (const key of cur.keys()) {
+          names.add(key.toLowerCase());
+        }
+      } catch (_) {}
+      return names;
+    }
+
+    async function readRealHistory(rootDir) {
+      try {
+        const fh = await rootDir.getFileHandle(HISTORY_FILE, { create: false });
+        const file = await fh.getFile();
+        const data = JSON.parse(await file.text());
+        return Array.isArray(data) ? data : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    async function writeRealHistory(rootDir, history) {
+      if (!history.length) {
+        try { await rootDir.removeEntry(HISTORY_FILE); } catch (_) {}
+        return;
+      }
+      const fh = await rootDir.getFileHandle(HISTORY_FILE, { create: true });
+      const writable = await fh.createWritable();
+      await writable.write(JSON.stringify(history, null, 2));
+      await writable.close();
+    }
+
+    async function moveFileHandle(srcParent, srcName, destParent, finalName) {
+      const fileHandle = await srcParent.getFileHandle(srcName, { create: false });
+      if (typeof fileHandle.move === "function") {
+        try {
+          await fileHandle.move(destParent, finalName);
+          return;
+        } catch (_) {}
+      }
+      const origFile = await fileHandle.getFile();
+      const newHandle = await destParent.getFileHandle(finalName, { create: true });
+      const writable = await newHandle.createWritable();
+      await origFile.stream().pipeTo(writable);
+
+      const copiedFile = await newHandle.getFile();
+      if (copiedFile.size !== origFile.size) {
+        try { await destParent.removeEntry(finalName); } catch (_) {}
+        throw new Error("複製後檔案大小不一致，已取消刪除原檔");
+      }
+      await srcParent.removeEntry(srcName);
+    }
+
+    // ─── 共用掃描與搬移計畫 ──────────────────────────────────────────
+    async function buildPlan(entries, skippedCount, existingLookup) {
+      const byMonth = document.getElementById("byMonth").checked;
+      const warnings = [];
+
+      // 第一階段：依檔案大小分組
+      const sizeGroups = new Map();
+      for (const item of entries) {
+        if (!sizeGroups.has(item.size)) sizeGroups.set(item.size, []);
+        sizeGroups.get(item.size).push(item);
+      }
+
+      const candidates = [];
+      for (const group of sizeGroups.values()) {
+        if (group.length >= 2) candidates.push(...group);
+      }
+
+      // 第二階段：僅針對大小相同檔案計算 SHA-256
+      const hashGroups = new Map();
+      const canWebCrypto = !!(window.crypto && crypto.subtle);
+      let processed = 0;
+
+      if (candidates.length > 0) {
+        setProgress(true, `正在比對疑似重複檔案（0 / ${candidates.length}）...`, 10);
+      }
+
+      for (const item of candidates) {
+        processed += 1;
+        setProgress(
+          true,
+          `正在計算 SHA-256：${item.name}（${processed} / ${candidates.length}）`,
+          10 + (processed / candidates.length) * 80
+        );
+
+        let hashVal = null;
+        if (item.isDemo) {
+          hashVal = item.hashSource;
+        } else if (!canWebCrypto) {
+          if (processed === 1) {
+            warnings.push("目前環境不支援 Web Crypto API（需使用 HTTPS 或 localhost），已略過 SHA-256 去重複比對，仍會執行自動分類。");
+          }
+        } else if (item.size > MAX_HASH_BYTES) {
+          warnings.push(`「${item.name}」超過 300 MB，已略過雜湊比對以免耗盡記憶體（仍會依類別分類）。`);
+        } else {
+          try {
+            const fileObj = item.getFile ? await item.getFile() : item.file;
+            hashVal = await calcSha256Hex(fileObj);
+          } catch (err) {
+            warnings.push(`無法讀取「${item.name}」進行雜湊比對：${err.message || err}`);
+          }
+        }
+
+        if (hashVal !== null) {
+          const key = `${item.size}:${hashVal}`;
+          if (!hashGroups.has(key)) hashGroups.set(key, []);
+          hashGroups.get(key).push(item);
+        }
+      }
+
+      const dupMap = new Map();
+      let dupGroupsCount = 0;
+      for (const group of hashGroups.values()) {
+        if (group.length < 2) continue;
+        dupGroupsCount += 1;
+        const { keeper, duplicates } = chooseOriginal(group);
+        for (const dup of duplicates) dupMap.set(dup, keeper);
+      }
+
+      const existingCache = new Map();
+      const reservedCache = new Map();
+      const moves = [];
+      const categoryStats = {};
+      let dupBytes = 0;
+
+      const sortedEntries = [...entries].sort((a, b) => {
+        const al = a.name.toLowerCase();
+        const bl = b.name.toLowerCase();
+        return al < bl ? -1 : al > bl ? 1 : 0;
+      });
+
+      for (const item of sortedEntries) {
+        const isDup = dupMap.has(item);
+        let destParts;
+        let categoryLabel;
+        let reason;
+
+        if (isDup) {
+          destParts = [DUP_FOLDER];
+          categoryLabel = DUP_FOLDER;
+          reason = `與「${dupMap.get(item).name}」內容完全相同`;
+          dupBytes += item.size;
+        } else {
+          const cat = getCategory(item.name);
+          if (byMonth) {
+            const ym = formatYearMonth(item.lastModified);
+            destParts = [cat, ym];
+            categoryLabel = `${cat}/${ym}`;
+          } else {
+            destParts = [cat];
+            categoryLabel = cat;
+          }
+          reason = "自動分類";
+        }
+
+        const dirKey = destParts.join("/");
+        if (!existingCache.has(dirKey)) {
+          existingCache.set(dirKey, await existingLookup(destParts));
+        }
+        if (!reservedCache.has(dirKey)) {
+          reservedCache.set(dirKey, new Set());
+        }
+
+        const finalName = makeUniqueName(item.name, existingCache.get(dirKey), reservedCache.get(dirKey));
+        moves.push({
+          srcName: item.name,
+          destParts,
+          finalName,
+          destRel: `${dirKey}/${finalName}`,
+          size: item.size,
+          lastModified: item.lastModified,
+          category: categoryLabel,
+          isDuplicate: isDup,
+          failed: false,
+          reason
+        });
+
+        if (!categoryStats[categoryLabel]) {
+          categoryStats[categoryLabel] = { count: 0, bytes: 0, isDuplicate: isDup };
+        }
+        categoryStats[categoryLabel].count += 1;
+        categoryStats[categoryLabel].bytes += item.size;
+      }
+
+      setProgress(false);
+
+      const sortedStats = Object.entries(categoryStats).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return {
+        folderName: app.folderName,
+        totalFiles: sortedEntries.length,
+        skippedFiles: skippedCount,
+        dupGroups: dupGroupsCount,
+        dupCount: dupMap.size,
+        dupBytes,
+        totalBytes: moves.reduce((s, m) => s + m.size, 0),
+        categoryStats: sortedStats,
+        moves,
+        warnings
+      };
+    }
+
+    function formatPlanReport(plan, applied = false) {
+      const modeLabel = applied ? "已完成整理" : "預覽模式（尚未更動任何檔案）";
+      const lines = [
+        "=".repeat(56),
+        `CleanBox 整理報告 — ${modeLabel}`,
+        `目標資料夾：${plan.folderName}`,
+        `報告時間：${formatDateTime()}`,
+        "=".repeat(56),
+        `掃描檔案數：${plan.totalFiles} 個（總大小 ${formatSize(plan.totalBytes)}）`,
+        `略過暫存／系統檔：${plan.skippedFiles} 個`,
+        `發現重複內容：${plan.dupGroups} 組，共 ${plan.dupCount} 個重複檔（可釋放 ${formatSize(plan.dupBytes)}）`,
         "",
-        "【分類統計】",
-    ]
-    if not plan["category_stats"]:
-        lines.append("  （目前最外層沒有需要整理的檔案）")
-    else:
-        for cat, stat in plan["category_stats"].items():
-            lines.append(f"  - {cat:<22} {stat['count']:>4} 個  ({format_size(stat['bytes'])})")
+        "【分類統計】"
+      ];
+      if (!plan.categoryStats.length) {
+        lines.push("  （目前最外層沒有需要整理的檔案）");
+      } else {
+        for (const [cat, stat] of plan.categoryStats) {
+          lines.push(`  - ${cat.padEnd(22, " ")} ${String(stat.count).padStart(4, " ")} 個  (${formatSize(stat.bytes)})`);
+        }
+      }
+      if (plan.moves.length) {
+        lines.push("", "【搬移明細】");
+        for (const m of plan.moves) {
+          const tag = m.failed ? "[失敗]" : (m.isDuplicate ? "[重複]" : "[分類]");
+          lines.push(`  ${tag} ${m.srcName}  →  ${m.destRel}  （${m.reason}）`);
+        }
+      }
+      lines.push("=".repeat(56));
+      return lines.join("\n");
+    }
 
-    if plan["moves"]:
-        lines.append("")
-        lines.append("【搬移明細（前 30 筆）】")
-        for m in plan["moves"][:30]:
-            tag = "[重複]" if m["is_duplicate"] else "[分類]"
-            lines.append(f"  {tag} {m['name']}  →  {m['dest_rel']}")
-        if len(plan["moves"]) > 30:
-            lines.append(f"  ……還有 {len(plan['moves']) - 30} 個檔案")
+    // ─── 三種模式載入與掃描 ──────────────────────────────────────────
+    async function rescanCurrent() {
+      if (app.mode === "none") return;
+      setBanner("", "");
+      try {
+        if (app.mode === "real") {
+          const entries = [];
+          let skipped = 0;
+          for await (const [name, handle] of app.dirHandle.entries()) {
+            if (handle.kind !== "file") continue;
+            if (shouldIgnore(name)) { skipped += 1; continue; }
+            const file = await handle.getFile();
+            entries.push({
+              name,
+              size: file.size,
+              lastModified: file.lastModified,
+              getFile: () => handle.getFile()
+            });
+          }
+          app.plan = await buildPlan(entries, skipped, (parts) => listExistingNames(app.dirHandle, parts));
+          app.hasHistory = (await readRealHistory(app.dirHandle)).length > 0;
+        } else if (app.mode === "preview") {
+          const entries = [];
+          let skipped = 0;
+          for (const file of app.previewFiles) {
+            if (shouldIgnore(file.name)) { skipped += 1; continue; }
+            entries.push({ name: file.name, size: file.size, lastModified: file.lastModified, file });
+          }
+          app.plan = await buildPlan(entries, skipped, async () => new Set());
+          app.hasHistory = false;
+        } else if (app.mode === "demo") {
+          const entries = [];
+          let skipped = 0;
+          for (const item of app.demo.topFiles) {
+            if (shouldIgnore(item.name)) { skipped += 1; continue; }
+            entries.push(item);
+          }
+          app.plan = await buildPlan(entries, skipped, async (parts) => {
+            const list = app.demo.subFiles[parts.join("/")] || [];
+            return new Set(list.map((f) => f.name.toLowerCase()));
+          });
+          app.hasHistory = app.demo.history.length > 0;
+        }
 
-    lines.append("=" * 56)
-    return "\n".join(lines)
+        app.lastActionMode = "preview";
+        app.lastReportText = formatPlanReport(app.plan, false);
+        setWarnings(app.plan.warnings);
+        renderAll();
+      } catch (err) {
+        setProgress(false);
+        setBanner("error", `掃描失敗：${err.message || err}`);
+      }
+    }
 
+    async function handleOpenRealDir() {
+      if (!supportsFSA) {
+        setBanner(
+          "warn",
+          "目前瀏覽器或網址環境不支援直接搬移本機檔案（需使用桌面版 Chrome / Edge，並透過 https:// 或 localhost 開啟）。請改用「唯讀預覽掃描」或「載入模擬範例」體驗。"
+        );
+        return;
+      }
+      try {
+        const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+        app.mode = "real";
+        app.dirHandle = handle;
+        app.folderName = handle.name;
+        app.previewFiles = [];
+        app.demo = null;
+        await rescanCurrent();
+        showToast(`已載入資料夾：${handle.name}`);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        setBanner("error", `無法開啟資料夾：${err.message || err}`);
+      }
+    }
 
-def load_history(target_dir: Path) -> List[Dict]:
-    history_path = target_dir / HISTORY_FILE
-    if not history_path.exists():
-        return []
-    try:
-        data = json.loads(history_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError):
-        return []
+    async function handlePreviewFiles(fileList) {
+      const all = Array.from(fileList || []);
+      if (!all.length) return;
+      const firstRel = all[0].webkitRelativePath || "";
+      const rootName = firstRel.includes("/") ? firstRel.split("/")[0] : "已選擇資料夾";
+      const topLevel = all.filter((f) => !f.webkitRelativePath || f.webkitRelativePath.split("/").length === 2);
 
+      app.mode = "preview";
+      app.dirHandle = null;
+      app.demo = null;
+      app.folderName = rootName;
+      app.previewFiles = topLevel;
+      await rescanCurrent();
+      showToast(`唯讀掃描完成：${topLevel.length} 個最外層檔案`);
+    }
 
-def save_history(target_dir: Path, history: List[Dict]) -> None:
-    history_path = target_dir / HISTORY_FILE
-    history_path.write_text(
-        json.dumps(history, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    function createDemoDataset() {
+      const day = 86400000;
+      const base = Date.now() - 40 * day;
+      return {
+        topFiles: [
+          { isDemo: true, name: "期末報告.pdf", size: 2450120, lastModified: base + 1 * day, hashSource: "PDF_A" },
+          { isDemo: true, name: "期末報告 (1).pdf", size: 2450120, lastModified: base + 3 * day, hashSource: "PDF_A" },
+          { isDemo: true, name: "期末報告 - Copy.pdf", size: 2450120, lastModified: base + 5 * day, hashSource: "PDF_A" },
+          { isDemo: true, name: "另一份報告.pdf", size: 2450120, lastModified: base + 2 * day, hashSource: "PDF_B" },
+          { isDemo: true, name: "活動合照.png", size: 3820400, lastModified: base + 10 * day, hashSource: "IMG_1" },
+          { isDemo: true, name: "成績統計.xlsx", size: 84200, lastModified: base + 12 * day, hashSource: "XLSX_1" },
+          { isDemo: true, name: "專題簡報.pptx", size: 6150000, lastModified: base + 32 * day, hashSource: "PPT_1" },
+          { isDemo: true, name: "社團紀錄.mp4", size: 48200000, lastModified: base + 33 * day, hashSource: "MP4_1" },
+          { isDemo: true, name: "備份資料.zip", size: 15800000, lastModified: base + 34 * day, hashSource: "ZIP_1" },
+          { isDemo: true, name: "VSCodeSetup.exe", size: 95400000, lastModified: base + 35 * day, hashSource: "EXE_1" },
+          { isDemo: true, name: "cleanbox.py", size: 14200, lastModified: base + 36 * day, hashSource: "PY_1" },
+          { isDemo: true, name: "演算法講義.epub", size: 5120000, lastModified: base + 37 * day, hashSource: "EPUB_1" },
+          { isDemo: true, name: "未知檔案.xyz", size: 1024, lastModified: base + 38 * day, hashSource: "XYZ_1" },
+          { isDemo: true, name: "下載到一半.crdownload", size: 300000, lastModified: base + 39 * day, hashSource: "TMP_1" },
+          { isDemo: true, name: ".DS_Store", size: 6148, lastModified: base + 39 * day, hashSource: "SYS_1" },
+          { isDemo: true, name: "desktop.ini", size: 282, lastModified: base + 39 * day, hashSource: "SYS_2" }
+        ],
+        subFiles: {
+          "03_圖片與設計": [
+            { isDemo: true, name: "活動合照.png", size: 1990000, lastModified: base - 10 * day, hashSource: "IMG_OLD" }
+          ]
+        },
+        history: []
+      };
+    }
 
+    async function handleLoadDemo() {
+      app.mode = "demo";
+      app.dirHandle = null;
+      app.previewFiles = [];
+      app.folderName = "Downloads（模擬範例）";
+      app.demo = createDemoDataset();
+      await rescanCurrent();
+      showToast("已載入 16 個模擬檔案（含重複檔、同名衝突與暫存檔）");
+    }
 
-def apply_plan(plan: Dict) -> Tuple[int, List[str]]:
-    """實際執行搬移並寫入還原紀錄。"""
-    target_dir = Path(plan["target_dir"])
-    if not plan["moves"]:
-        return 0, []
+    // ─── 正式整理與還原 ──────────────────────────────────────────────
+    async function executeApply() {
+      const plan = app.plan;
+      if (!plan || !plan.moves.length) return;
 
-    executed: List[Dict] = []
-    errors: List[str] = []
-    created_dirs: set = set()
+      if (app.mode === "real") {
+        const executed = [];
+        const errors = [];
+        const createdDirsMap = new Map();
+        const total = plan.moves.length;
 
-    for m in plan["moves"]:
-        src = Path(m["src"])
-        dst = Path(m["dst"])
-        try:
-            # 紀錄本次新建的資料夾，方便一鍵還原時清除空資料夾
-            rel_parts = dst.parent.relative_to(target_dir).parts
-            cur = target_dir
-            for part in rel_parts:
-                cur = cur / part
-                if not cur.exists():
-                    created_dirs.add(str(cur))
-            dst.parent.mkdir(parents=True, exist_ok=True)
+        setProgress(true, `準備搬移（0 / ${total}）...`, 5);
 
-            # 實際搬移前再次確認目標不存在，確保絕不覆蓋
-            final_dst = dst
-            idx = 1
-            while final_dst.exists():
-                final_dst = dst.with_name(f"{dst.stem} ({idx}){dst.suffix}")
-                idx += 1
+        for (let i = 0; i < total; i++) {
+          const m = plan.moves[i];
+          setProgress(true, `正在搬移：${m.srcName}（${i + 1} / ${total}）`, ((i + 1) / total) * 100);
+          try {
+            let destDir = app.dirHandle;
+            for (let d = 0; d < m.destParts.length; d++) {
+              const part = m.destParts[d];
+              const prefixParts = m.destParts.slice(0, d + 1);
+              const prefixKey = prefixParts.join("/");
+              let existed = true;
+              try {
+                destDir = await destDir.getDirectoryHandle(part, { create: false });
+              } catch (e) {
+                if (e.name === "NotFoundError") {
+                  existed = false;
+                  destDir = await destDir.getDirectoryHandle(part, { create: true });
+                } else {
+                  throw e;
+                }
+              }
+              if (!existed && !createdDirsMap.has(prefixKey)) {
+                createdDirsMap.set(prefixKey, prefixParts);
+              }
+            }
 
-            shutil.move(str(src), str(final_dst))
-            executed.append({"src": str(src), "dst": str(final_dst)})
-        except OSError as e:
-            errors.append(f"{src.name} 搬移失敗：{e}")
+            const existingNames = new Set();
+            for await (const key of destDir.keys()) existingNames.add(key.toLowerCase());
+            const finalName = makeUniqueName(m.finalName, existingNames, new Set());
 
-    if executed:
-        history = load_history(target_dir)
-        history.append({
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "moves": executed,
-            "created_dirs": sorted(created_dirs, key=len, reverse=True),
-        })
-        save_history(target_dir, history)
+            await moveFileHandle(app.dirHandle, m.srcName, destDir, finalName);
+            executed.push({ srcName: m.srcName, dstParts: m.destParts, dstName: finalName });
+            m.finalName = finalName;
+            m.destRel = `${m.destParts.join("/")}/${finalName}`;
+            m.failed = false;
+          } catch (err) {
+            m.failed = true;
+            errors.push(`${m.srcName} 搬移失敗：${err.message || err}`);
+          }
+        }
 
-    return len(executed), errors
+        setProgress(false);
 
+        if (executed.length > 0) {
+          const history = await readRealHistory(app.dirHandle);
+          const createdDirs = Array.from(createdDirsMap.values()).sort((a, b) => b.length - a.length);
+          history.push({ timestamp: new Date().toISOString(), moves: executed, createdDirs });
+          await writeRealHistory(app.dirHandle, history);
+          app.hasHistory = true;
+        }
 
-def undo_last_run(target_dir: Path) -> Tuple[int, List[str]]:
-    """一鍵還原最近一次整理操作，並清理已變空的資料夾。"""
-    history = load_history(target_dir)
-    if not history:
-        return 0, ["找不到可供還原的操作紀錄。"]
+        app.lastActionMode = "applied";
+        app.lastReportText = formatPlanReport(plan, true);
+        if (errors.length) {
+          setBanner("warn", `已整理 ${executed.length} 個檔案，有 ${errors.length} 個發生錯誤。`);
+          setWarnings(errors);
+        } else {
+          const dupMsg = plan.dupCount > 0 ? `重複檔已集中到「${DUP_FOLDER}」，請確認後再手動刪除。` : "";
+          setBanner("success", `完成！已整理 ${executed.length} 個檔案，隨時可點「一鍵還原上一次」。${dupMsg}`);
+          setWarnings([]);
+        }
+        renderAll();
+        showToast(`完成搬移 ${executed.length} 個檔案`);
+      } else if (app.mode === "demo") {
+        const executed = [];
+        const createdDirsMap = new Map();
 
-    last_run = history.pop()
-    restored = 0
-    errors: List[str] = []
+        for (const m of plan.moves) {
+          const idx = app.demo.topFiles.findIndex((f) => f.name === m.srcName);
+          if (idx === -1) continue;
+          const [item] = app.demo.topFiles.splice(idx, 1);
 
-    for item in reversed(last_run.get("moves", [])):
-        src = Path(item["src"])
-        dst = Path(item["dst"])
-        if not dst.exists():
-            errors.append(f"找不到要還原的檔案：{dst.name}")
-            continue
-        try:
-            src.parent.mkdir(parents=True, exist_ok=True)
-            restore_target = src
-            idx = 1
-            while restore_target.exists():
-                restore_target = src.with_name(f"{src.stem}_還原{idx}{src.suffix}")
-                idx += 1
-            shutil.move(str(dst), str(restore_target))
-            restored += 1
-        except OSError as e:
-            errors.append(f"還原 {dst.name} 失敗：{e}")
+          const key = m.destParts.join("/");
+          if (!app.demo.subFiles[key]) {
+            app.demo.subFiles[key] = [];
+            createdDirsMap.set(key, m.destParts);
+          }
+          app.demo.subFiles[key].push({ ...item, name: m.finalName });
+          executed.push({ srcName: m.srcName, dstParts: m.destParts, dstName: m.finalName });
+        }
 
-    # 由深到淺移除本次建立且已變空的資料夾
-    for d_str in last_run.get("created_dirs", []):
-        d = Path(d_str)
-        try:
-            if d.exists() and d.is_dir() and not any(d.iterdir()):
-                d.rmdir()
-        except OSError:
-            pass
+        app.demo.history.push({
+          timestamp: new Date().toISOString(),
+          moves: executed,
+          createdDirs: Array.from(createdDirsMap.values()).sort((a, b) => b.length - a.length)
+        });
+        app.hasHistory = true;
+        app.lastActionMode = "applied";
+        app.lastReportText = formatPlanReport(plan, true);
 
-    if history:
-        save_history(target_dir, history)
-    else:
-        history_path = target_dir / HISTORY_FILE
-        if history_path.exists():
-            history_path.unlink()
+        const renamed = plan.moves.find((m) => m.finalName !== m.srcName);
+        const renameMsg = renamed ? `，撞名的「${renamed.srcName}」也已自動改為「${renamed.finalName}」` : "";
+        setBanner(
+          "success",
+          `（模擬模式）已整理 ${executed.length} 個檔案！重複檔已移至「${DUP_FOLDER}」${renameMsg}。你可以點「一鍵還原上一次」測試回滾。`
+        );
+        renderAll();
+        showToast(`模擬整理完成：${executed.length} 個檔案`);
+      }
+    }
 
-    return restored, errors
+    async function executeUndo() {
+      if (app.mode === "real") {
+        const history = await readRealHistory(app.dirHandle);
+        if (!history.length) {
+          showToast("找不到可供還原的紀錄");
+          return;
+        }
+        const lastRun = history.pop();
+        const moves = lastRun.moves || [];
+        let restored = 0;
+        const errors = [];
 
+        setProgress(true, `正在還原（0 / ${moves.length}）...`, 0);
 
-def write_report_file(target_dir: Path, content: str) -> Path:
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = target_dir / f"{REPORT_PREFIX}{stamp}.txt"
-    report_path.write_text(content, encoding="utf-8")
-    return report_path
+        for (let i = moves.length - 1; i >= 0; i--) {
+          const item = moves[i];
+          setProgress(true, `正在還原：${item.dstName}`, ((moves.length - i) / Math.max(1, moves.length)) * 100);
+          try {
+            let srcDir = app.dirHandle;
+            for (const part of item.dstParts) {
+              srcDir = await srcDir.getDirectoryHandle(part, { create: false });
+            }
+            const existingRoot = new Set();
+            for await (const key of app.dirHandle.keys()) existingRoot.add(key.toLowerCase());
+            let targetName = item.srcName;
+            if (existingRoot.has(targetName.toLowerCase())) {
+              const { stem, suffix } = splitName(item.srcName);
+              let c = 1;
+              while (existingRoot.has(`${stem}_還原${c}${suffix}`.toLowerCase())) c += 1;
+              targetName = `${stem}_還原${c}${suffix}`;
+            }
+            await moveFileHandle(srcDir, item.dstName, app.dirHandle, targetName);
+            restored += 1;
+          } catch (err) {
+            errors.push(`還原 ${item.dstName} 失敗：${err.message || err}`);
+          }
+        }
 
+        for (const parts of lastRun.createdDirs || []) {
+          try {
+            let parent = app.dirHandle;
+            for (let j = 0; j < parts.length - 1; j++) {
+              parent = await parent.getDirectoryHandle(parts[j], { create: false });
+            }
+            const dirName = parts[parts.length - 1];
+            const child = await parent.getDirectoryHandle(dirName, { create: false });
+            let empty = true;
+            for await (const _ of child.values()) { empty = false; break; }
+            if (empty) await parent.removeEntry(dirName);
+          } catch (_) {}
+        }
 
-def run_interactive(script_path: Optional[Path]) -> None:
-    """互動式中文選單，直接執行 python cleanbox.py 就能使用。"""
-    default_downloads = Path.home() / "Downloads"
-    print("\n歡迎使用 CleanBox 下載資料夾整理神器！")
-    raw_path = input(f"請輸入要整理的資料夾路徑（直接按 Enter 使用 {default_downloads}）：").strip()
-    target_dir = Path(raw_path.strip('"').strip("'")).expanduser() if raw_path else default_downloads
+        setProgress(false);
+        await writeRealHistory(app.dirHandle, history);
+        await rescanCurrent();
+        if (errors.length) {
+          setBanner("warn", `已還原 ${restored} 個檔案，有 ${errors.length} 個失敗。`);
+          setWarnings(errors);
+        } else {
+          setBanner("success", `已完整還原 ${restored} 個檔案，並清理本次新建的空資料夾。`);
+        }
+        showToast(`已還原 ${restored} 個檔案`);
+      } else if (app.mode === "demo") {
+        const lastRun = app.demo.history.pop();
+        if (!lastRun) return;
+        let restored = 0;
+        for (let i = lastRun.moves.length - 1; i >= 0; i--) {
+          const item = lastRun.moves[i];
+          const key = item.dstParts.join("/");
+          const list = app.demo.subFiles[key] || [];
+          const pos = list.findIndex((f) => f.name === item.dstName);
+          if (pos === -1) continue;
+          const [movedFile] = list.splice(pos, 1);
 
-    if not target_dir.exists() or not target_dir.is_dir():
-        print(f"錯誤：找不到資料夾「{target_dir}」")
-        sys.exit(1)
+          const existing = new Set(app.demo.topFiles.map((f) => f.name.toLowerCase()));
+          let targetName = item.srcName;
+          if (existing.has(targetName.toLowerCase())) {
+            const { stem, suffix } = splitName(item.srcName);
+            let c = 1;
+            while (existing.has(`${stem}_還原${c}${suffix}`.toLowerCase())) c += 1;
+            targetName = `${stem}_還原${c}${suffix}`;
+          }
+          app.demo.topFiles.push({ ...movedFile, name: targetName });
+          restored += 1;
+        }
+        for (const parts of lastRun.createdDirs || []) {
+          const key = parts.join("/");
+          if (app.demo.subFiles[key] && app.demo.subFiles[key].length === 0) {
+            delete app.demo.subFiles[key];
+          }
+        }
+        await rescanCurrent();
+        setBanner("success", `（模擬模式）已還原 ${restored} 個檔案，原本就存在的「03_圖片與設計/活動合照.png」仍完整保留！`);
+        showToast(`已還原 ${restored} 個檔案`);
+      }
+    }
 
-    while True:
-        print(f"\n目前資料夾：{target_dir}")
-        print("1. 預覽整理結果（不移動檔案）")
-        print("2. 正式整理（依類別分類 ＋ 重複檔集中）")
-        print("3. 正式整理（依類別 + 年月 YYYY-MM 分類 ＋ 重複檔集中）")
-        print("4. 一鍵還原上一次整理")
-        print("0. 離開")
-        choice = input("請輸入選項（0-4）：").strip()
+    // ─── 畫面渲染 ────────────────────────────────────────────────────
+    function renderModeBanner() {
+      const banner = document.getElementById("modeBanner");
+      const title = document.getElementById("modeTitle");
+      const badge = document.getElementById("modeBadge");
+      const desc = document.getElementById("modeDesc");
+      const pill = document.getElementById("targetFolderLabel");
 
-        if choice == "0":
-            print("已離開 CleanBox。")
-            break
-        elif choice == "1":
-            plan = scan_folder(target_dir, by_month=False, script_path=script_path)
-            print("\n" + format_plan_report(plan, applied=False))
-        elif choice in ("2", "3"):
-            by_month = choice == "3"
-            plan = scan_folder(target_dir, by_month=by_month, script_path=script_path)
-            print("\n" + format_plan_report(plan, applied=False))
-            if not plan["moves"]:
-                continue
-            confirm = input("確定要執行以上搬移嗎？（輸入 y 確認，其他鍵取消）：").strip().lower()
-            if confirm == "y":
-                count, errs = apply_plan(plan)
-                print(f"完成！已整理 {count} 個檔案（隨時可用選項 4 一鍵還原）。")
-                if plan["dup_count"] > 0:
-                    print(f"重複檔已集中移到「{DUP_FOLDER}」，請確認後再自行決定是否刪除。")
-                for err in errs:
-                    print(f"  [注意] {err}")
-            else:
-                print("已取消，未更動任何檔案。")
-        elif choice == "4":
-            restored, errs = undo_last_run(target_dir)
-            print(f"已還原 {restored} 個檔案。")
-            for err in errs:
-                print(f"  [注意] {err}")
-        else:
-            print("無效選項，請輸入 0～4。")
-
-
-def main() -> None:
-    script_path = Path(__file__).resolve() if "__file__" in globals() else None
-    parser = argparse.ArgumentParser(
-        description="CleanBox — 下載資料夾一鍵自動分類與去重複整理神器"
-    )
-    parser.add_argument(
-        "--path",
-        type=str,
-        default=None,
-        help="目標資料夾路徑（未指定參數時將進入互動模式）",
-    )
-    parser.add_argument(
-        "--by-month",
-        action="store_true",
-        help="分類後再依檔案修改年月（YYYY-MM）建立子資料夾",
-    )
-    parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="正式執行搬移（未加此參數預設為預覽模式，不會動到檔案）",
-    )
-    parser.add_argument(
-        "--undo",
-        action="store_true",
-        help="一鍵還原上一次整理操作",
-    )
-    parser.add_argument(
-        "--report",
-        action="store_true",
-        help="將整理報告另存為文字檔",
-    )
-
-    if len(sys.argv) == 1:
-        run_interactive(script_path)
-        return
-
-    args = parser.parse_args()
-    target_dir = Path(args.path).expanduser() if args.path else Path.home() / "Downloads"
-    if not target_dir.exists() or not target_dir.is_dir():
-        print(f"錯誤：找不到資料夾「{target_dir}」", file=sys.stderr)
-        sys.exit(1)
-
-    if args.undo:
-        restored, errs = undo_last_run(target_dir)
-        print(f"已還原 {restored} 個檔案。")
-        for err in errs:
-            print(f"  [注意] {err}")
-        return
-
-    plan = scan_folder(target_dir, by_month=args.by_month, script_path=script_path)
-    if args.apply:
-        count, errs = apply_plan(plan)
-        report = format_plan_report(plan, applied=True)
-        print(report)
-        print(f"實際搬移成功：{count} 個檔案。")
-        if plan["dup_count"] > 0:
-            print(f"重複檔已集中到「{DUP_FOLDER}」，請確認無誤後再手動刪除以釋放空間。")
-        for err in errs:
-            print(f"  [注意] {err}")
-    else:
-        report = format_plan_report(plan, applied=False)
-        print(report)
-        print("提示：目前僅為預覽。加上 --apply 參數才會正式移動檔案。")
-
-    if args.report:
-        rp = write_report_file(target_dir, report)
-        print(f"報告已儲存至：{rp}")
-
-
-if __name__ == "__main__":
-    main()
+      banner.className = "card mode-banner";
+      pill.textContent = app.folderName || "未載
